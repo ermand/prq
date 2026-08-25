@@ -10,20 +10,25 @@
  */
 
 import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
-import { useState } from "react";
-import { byPr } from "../../../src/changes";
-import { flatten, groupIntoBuckets } from "../../../src/domain";
+import { useEffect, useState } from "react";
+import { byPr, type Change } from "../../../src/changes";
+import { flatten, groupIntoBuckets, type PullRequest } from "../../../src/domain";
 import { matchesFilter, relativeAge } from "../../../src/render";
 import { Detail } from "../components/detail";
-import { Row } from "../components/row";
-import { BUCKET_TONE, Pill } from "../components/ui";
+import { boardRowId, Row } from "../components/row";
+import { BUCKET_TONE, Button, Pill } from "../components/ui";
 import {
-  PAGE_TOOLBAR,
-  TABLE_HEADER,
-  TOOLBAR_CONTENT,
-  TOOLBAR_CONTROL,
-} from "../components/system";
+  FilterSearch,
+  PageShell,
+  PageToolbar,
+  ToolbarActions,
+  ToolbarSummary,
+} from "../components/chrome";
+import { PAGE_FRAME, TABLE_HEADER } from "../components/system";
 import { getBoard, runSync } from "../server/board";
+import { VariantB, VariantC } from "../components/board-prototype";
+import { PulseSummary } from "../components/pulse-summary";
+import { PrototypeSwitcher, BOARD_VARIANTS } from "../components/prototype-switcher";
 
 /**
  * Every parameter is optional, and the annotation below is what makes that true
@@ -100,12 +105,16 @@ function Board() {
    * and silently dropped filters; naming all six once is what keeps the
    * compiler able to catch a forgotten one.
    */
-  const search = { q, flat, pr: selectedId, changed, prov, nodraft };
+  const search = { q, flat, pr: selectedId, changed, prov, nodraft, variant };
 
-  // A PR that has left the set has no row to mark, so the count would otherwise
-  // be the only trace of it. `left` carries the repo and nothing more, because
-  // the store holds current rows only.
-  const departed = board.changes.filter((c) => c.kind === "left");
+  function closeDetail() {
+    void navigate({
+      search: { ...search, pr: undefined },
+      replace: true,
+      resetScroll: false,
+    });
+  }
+
 
   async function sync() {
     setSyncing(true);
@@ -200,57 +209,58 @@ function Board() {
               to="/"
               search={{ ...search, flat: flat ? undefined : true }}
               resetScroll={false}
+              title={flat ? "Group by what they need from you" : "Show one ungrouped list"}
+              aria-current={flat === true ? "true" : undefined}
+              className="rounded-md"
             >
               <Pill active={flat === true}>{flat ? "group" : "flat"}</Pill>
             </Link>
 
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="toolbar"
               onClick={sync}
               disabled={syncing}
-              className="h-8 rounded-md bg-accent-emphasis px-3 text-chip text-white transition-colors hover:bg-accent hover:text-canvas disabled:cursor-not-allowed disabled:opacity-50"
+              aria-busy={syncing}
             >
               {syncing ? "syncing…" : "sync"}
-            </button>
-          </div>
-        </div>
-      </header>
+            </Button>
+        </ToolbarActions>
+      </PageToolbar>
 
       {(failures.length > 0 || syncError !== null || board.baselineReset) && (
-        <div className="shrink-0 space-y-1 border-b border-border-muted bg-surface px-4 py-2">
+        <div className="shrink-0 border-b border-border-muted bg-surface">
+          <div className={`${PAGE_FRAME} space-y-1 py-2`}>
           {board.baselineReset && (
-            <p className="text-body text-accent">
+            <p role="status" className="text-body text-accent">
               Baseline set — the next sync is the first that can report changes.
             </p>
           )}
           {failures.map((failure) => (
-            <p key={failure} className="text-body text-attention">
+            <p key={failure} role="status" className="text-body text-attention">
               Incomplete — {failure}. Previous rows are still shown.
             </p>
           ))}
           {syncError !== null && (
-            <p className="text-body text-danger">Sync failed — {syncError}</p>
+            <p role="alert" className="text-body text-danger">Sync failed — {syncError}</p>
           )}
+          </div>
         </div>
       )}
 
-      {departed.length > 0 && (
-        <div className="shrink-0 border-b border-border-muted px-4 py-2 text-body text-fg-muted">
-          {departed.length} merged, closed, or no longer involving you
-          <span className="text-fg-muted">
-            {" — "}
-            {[...new Set(departed.map((c) => c.from).filter((r): r is string => r !== null))].join(", ")}
-          </span>
-        </div>
-      )}
+      <PulseSummary
+        prs={board.prs}
+        changes={board.changes}
+        changesByPr={changesByPr}
+      />
 
-      <div className="flex min-h-0 flex-1">
-        <main className="min-w-0 flex-1 overflow-y-auto">
+      <div className={`${PAGE_FRAME} min-h-0 flex-1 overflow-y-auto`}>
+        <main aria-busy={syncing}>
           {visible.length === 0 ? (
             <Empty synced={board.lastSync !== null} filtered={filter !== ""} />
           ) : flat ? (
             <ul>
-              {flatten(visible).map((pr) => (
+              {ordered.map((pr) => (
                 <li key={pr.id}>
                   <Row
                     pr={pr}
