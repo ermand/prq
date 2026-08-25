@@ -18,7 +18,7 @@ import {
   type PullRequest,
 } from "../../../src/domain";
 import { relativeAge } from "../../../src/render";
-import { ChangeBadges } from "./pulse-summary";
+import { ChangeBadges, PulseSummary } from "./pulse-summary";
 import { PAGE_FRAME } from "./system";
 import { Button, RepoPath } from "./ui";
 
@@ -159,43 +159,9 @@ export function VariantC({
         state moved={moved.length} quiet={quiet.length} departed={departed.length} showQuiet=
         {String(showQuiet)}
       </p>
-      <section className={`${PAGE_FRAME} py-6`}>
-        <p className="text-label tracking-wide text-fg-muted uppercase">since last sync</p>
-        <h2 className="mt-1 text-title text-fg">
-          {moved.length === 0 ? "Nothing moved" : `${moved.length} pull request${moved.length === 1 ? "" : "s"} moved`}
-        </h2>
-        <p className="mt-1 max-w-xl text-body text-fg-muted">
-          The rest of the board is inventory. This is the diff you opened the tool for.
-        </p>
-      </section>
-      {departed.length > 0 && (
-        <p className={`${PAGE_FRAME} border-y border-border-muted py-2 text-body text-fg-muted`}>
-          {departed.length} left the set
-          {" — "}
-          {[...new Set(departed.map((c) => c.from).filter(Boolean))].join(", ")}
-        </p>
-      )}
-      {moved.length === 0 ? (
-        <p className={`${PAGE_FRAME} py-8 text-body text-fg-muted`}>
-          Sync again to get a diff. Until then there is nothing to pulse.
-        </p>
-      ) : (
-        <ul>
-          {moved.map((pr) => (
-            <li
-              key={pr.id}
-              className={`${PAGE_FRAME} flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border-muted py-3`}
-            >
-              <span className="min-w-0 flex-1 truncate text-body text-fg">{pr.title}</span>
-              <RepoPath path={pr.repo} className="text-meta" />
-              <span className="font-mono text-meta text-fg-muted">#{pr.number}</span>
-              <ChangeBadges pr={pr} changes={changesByPr.get(pr.id) ?? []} />
-            </li>
-          ))}
-        </ul>
-      )}
+      <PulseSummary prs={prs} changes={changes} changesByPr={changesByPr} />
       {quiet.length > 0 && (
-        <section className="border-t border-border-muted">
+        <section>
           <div className={`${PAGE_FRAME} flex items-center py-2`}>
             <p className="text-label tracking-wide text-fg-muted uppercase">
               quiet · {quiet.length}
