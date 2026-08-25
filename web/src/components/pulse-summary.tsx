@@ -66,7 +66,19 @@ export function PulseSummary({
               key={pr.id}
               className={`${PAGE_FRAME} flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border-muted py-3`}
             >
-              <span className="min-w-0 flex-1 truncate text-body text-fg">{pr.title}</span>
+              {pr.url === null ? (
+                <span className="min-w-0 flex-1 truncate text-body text-fg">{pr.title}</span>
+              ) : (
+                <a
+                  href={pr.url}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  aria-label={`Open ${pr.repo}#${pr.number} on ${pr.provider === "gitlab" ? "GitLab" : "GitHub"}`}
+                  className="min-w-0 flex-1 truncate text-body text-fg hover:text-accent focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  {pr.title}
+                </a>
+              )}
               <RepoPath path={pr.repo} className="text-meta" />
               <span className="font-mono text-meta text-fg-muted">#{pr.number}</span>
               <ChangeBadges pr={pr} changes={changesByPr.get(pr.id) ?? []} />

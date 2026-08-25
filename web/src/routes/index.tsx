@@ -325,14 +325,14 @@ function Board() {
         </div>
       )}
 
-      <PulseSummary
-        prs={board.prs}
-        changes={board.changes}
-        changesByPr={changesByPr}
-      />
 
       <div className={`${PAGE_FRAME} min-h-0 flex-1 overflow-y-auto`}>
         <main aria-busy={syncing}>
+          <PulseSummary
+            prs={board.prs}
+            changes={board.changes}
+            changesByPr={changesByPr}
+          />
           {visible.length === 0 ? (
             <Empty synced={board.lastSync !== null} filtered={filter !== ""} />
           ) : flat ? (
