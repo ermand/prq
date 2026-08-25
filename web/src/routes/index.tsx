@@ -28,7 +28,6 @@ import { PAGE_FRAME, TABLE_HEADER } from "../components/system";
 import { getBoard, runSync } from "../server/board";
 import { VariantB, VariantC } from "../components/board-prototype";
 import { PulseSummary } from "../components/pulse-summary";
-import { PrototypeSwitcher, BOARD_VARIANTS } from "../components/prototype-switcher";
 
 /**
  * Every parameter is optional, and the annotation below is what makes that true
@@ -399,9 +398,6 @@ function Board() {
       <DetailDrawer selected={selected} now={now} changesByPr={changesByPr} onClose={closeDetail} />
     </PageShell>
       )}
-      {import.meta.env.DEV ? (
-        <PrototypeSwitcher from="/" variants={BOARD_VARIANTS} />
-      ) : null}
     </>
   );
 }

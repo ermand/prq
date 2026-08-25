@@ -35,7 +35,7 @@ export function PulseSummary({
 }) {
   const moved = prs.filter((pr) => (changesByPr.get(pr.id)?.length ?? 0) > 0);
   const departed = changes.filter((change) => change.kind === "left");
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const contentId = useId();
 
   if (moved.length === 0 && departed.length === 0) return null;
