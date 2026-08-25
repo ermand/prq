@@ -58,32 +58,30 @@ export function PulseSummary({
           </span>
         </Button>
       </div>
-      {expanded && (
-        <div id={contentId}>
-          {departed.length > 0 && (
-            <p className={`${PAGE_FRAME} border-t border-border-muted py-2 text-body text-fg-muted`}>
-              {departed.length} left the set
-              {" — "}
-              {[...new Set(departed.map((change) => change.from).filter((repo): repo is string => repo !== null))].join(", ")}
-            </p>
-          )}
-          {moved.length > 0 && (
-            <ul className="border-t border-border-muted">
-              {moved.map((pr) => (
-                <li
-                  key={pr.id}
-                  className={`${PAGE_FRAME} flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border-muted py-3 last:border-b-0`}
-                >
-                  <span className="min-w-0 flex-1 truncate text-body text-fg">{pr.title}</span>
-                  <RepoPath path={pr.repo} className="text-meta" />
-                  <span className="font-mono text-meta text-fg-muted">#{pr.number}</span>
-                  <ChangeBadges pr={pr} changes={changesByPr.get(pr.id) ?? []} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+      <div id={contentId} hidden={!expanded}>
+        {departed.length > 0 && (
+          <p className={`${PAGE_FRAME} border-t border-border-muted py-2 text-body text-fg-muted`}>
+            {departed.length} left the set
+            {" — "}
+            {[...new Set(departed.map((change) => change.from).filter((repo): repo is string => repo !== null))].join(", ")}
+          </p>
+        )}
+        {moved.length > 0 && (
+          <ul className="border-t border-border-muted">
+            {moved.map((pr) => (
+              <li
+                key={pr.id}
+                className={`${PAGE_FRAME} flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border-muted py-3 last:border-b-0`}
+              >
+                <span className="min-w-0 flex-1 truncate text-body text-fg">{pr.title}</span>
+                <RepoPath path={pr.repo} className="text-meta" />
+                <span className="font-mono text-meta text-fg-muted">#{pr.number}</span>
+                <ChangeBadges pr={pr} changes={changesByPr.get(pr.id) ?? []} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </section>
   );
 }
