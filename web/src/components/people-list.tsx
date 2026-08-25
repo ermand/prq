@@ -42,12 +42,18 @@ import { NameEditor } from "./name-editor";
 import { SameNameMerge, sameNameGroups } from "./same-name";
 import { Badge, Pill, providerLabel } from "./ui";
 import {
+  EmptyState,
+  FilterSearch,
+  PageShell,
+  PageToolbar,
+  ToolbarActions,
+  ToolbarSummary,
+} from "./chrome";
+import {
   PAGE_FRAME,
-  PAGE_TOOLBAR,
-  TABLE_HEADER,
+  TABLE_HEAD,
   TABLE_ROW,
-  TOOLBAR_CONTENT,
-  TOOLBAR_CONTROL,
+  TABLE_ROW_HOVER,
 } from "./system";
 
 /**
@@ -124,17 +130,9 @@ export function PeopleList({
   const duplicates = sameNameGroups(visible);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/*
-       * The page had no heading of any level. The header spends its width on the
-       * identity count and what is hidden rather than on a title, and the nav
-       * already marks the tab — so the root heading is `sr-only` rather than a
-       * second copy of the word "People" above it.
-       */}
-      <h1 className="sr-only">People</h1>
-      <header className={PAGE_TOOLBAR}>
-        <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT}`}>
-          <span className="text-meta text-fg-muted">
+    <PageShell title="People">
+      <PageToolbar>
+        <ToolbarSummary>
             {visible.length} identit{visible.length === 1 ? "y" : "ies"}
             {filter !== "" && <> {" · "}of {people.people.length}</>}
             {hiddenInactive > 0 && (
@@ -146,25 +144,24 @@ export function PeopleList({
             {hiddenBots > 0 && (
               <>
                 {" · "}
-                <span className="text-fg-muted">
+                <span>
                   {hiddenBots} bot{hiddenBots === 1 ? "" : "s"} hidden
                 </span>
               </>
             )}
             {people.censusAt !== null && <> {" · "}census {people.censusAt.slice(0, 10)}</>}
-          </span>
+        </ToolbarSummary>
 
-          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-            <input
-              type="search"
+          <ToolbarActions>
+            <FilterSearch
               value={filter}
               placeholder="Filter people"
-              aria-label="Filter people by name or account"
-              onChange={(e) =>
-                navigate({
+              label="Filter people by name or account"
+              onChange={(q) =>
+                void navigate({
                   to: "/people",
                   search: {
-                    q: e.target.value || undefined,
+                    q: q || undefined,
                     bots: bots ? true : undefined,
                     inactive: inactive ? true : undefined,
                   },
@@ -172,7 +169,6 @@ export function PeopleList({
                   resetScroll: false,
                 })
               }
-              className={`${TOOLBAR_CONTROL} w-48`}
             />
 
             <Link
@@ -192,9 +188,8 @@ export function PeopleList({
             >
               <Pill active={bots}>bots</Pill>
             </Link>
-          </div>
-        </div>
-      </header>
+          </ToolbarActions>
+      </PageToolbar>
 
       {/*
        * Scrolls on both axes. Horizontal had to be declared: with only
@@ -205,13 +200,13 @@ export function PeopleList({
        */}
       <main className="min-h-0 flex-1 overflow-auto">
         {visible.length === 0 ? (
-          <p className="p-4 text-body text-fg-muted">
+          <EmptyState>
             {filter === ""
               ? "No identities in the census."
               : hiddenBots > 0
                 ? `Nothing matches that filter except ${hiddenBots} bot — turn on "bots" to see it.`
                 : "Nothing matches that filter."}
-          </p>
+          </EmptyState>
         ) : (
           /*
            * Capped and centred rather than full-bleed. A person's name is a dozen
@@ -242,7 +237,7 @@ export function PeopleList({
             <div
               role="row"
               aria-rowindex={1}
-              className={`${COL.min} ${TABLE_HEADER} sticky top-0 z-10 flex items-center gap-3 border-b border-border-muted bg-canvas px-4 text-label tracking-wide text-fg-muted uppercase backdrop-blur`}
+              className={`${COL.min} ${TABLE_HEAD} flex items-center gap-3 px-4`}
             >
               <span role="columnheader" className="min-w-0 flex-1">person · accounts</span>
               <span role="columnheader" className={COL.n}>opened</span>
@@ -268,7 +263,7 @@ export function PeopleList({
           </div>
         )}
       </main>
-    </div>
+    </PageShell>
   );
 }
 function PersonRowView({
@@ -297,7 +292,7 @@ function PersonRowView({
     <div
       role="row"
       aria-rowindex={rowIndex}
-      className={`${COL.min} ${TABLE_ROW} group relative flex items-center gap-3 border-b border-border-muted px-4 hover:bg-surface ${
+      className={`${COL.min} ${TABLE_ROW} ${TABLE_ROW_HOVER} group relative flex items-center gap-3 border-b border-border-muted px-4 ${
         // Dimmed, never hidden here: this row is only reachable because a filter
         // asked for it, and it has to stay legible enough to switch back on.
         person.active ? "" : "border-l-2 border-l-attention/40 bg-attention/[0.03]"
@@ -323,7 +318,7 @@ function PersonRowView({
         <NameEditor
           id={person.id}
           label={person.label}
-          textClass="text-title text-fg"
+          textClass="text-body text-fg"
           onEditingChange={setEditing}
         />
         {person.bot && <Badge tone="mute">bot</Badge>}

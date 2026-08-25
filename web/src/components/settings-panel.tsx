@@ -44,14 +44,13 @@ import {
   setProjectActive,
 } from "../server/settings";
 import { ActiveToggle } from "./active-toggle";
-import { providerLabel } from "./ui";
+import { Button, Num, providerLabel, RepoPath } from "./ui";
+import { PageShell, PageToolbar, ToolbarSummary } from "./chrome";
 import {
   PAGE_FRAME,
-  PAGE_TOOLBAR,
-  ROW_CONTROL,
-  TABLE_HEADER,
+  TABLE_HEAD,
   TABLE_ROW,
-  TOOLBAR_CONTENT,
+  TABLE_ROW_HOVER,
   TOOLBAR_CONTROL,
 } from "./system";
 
@@ -88,11 +87,6 @@ const COLS =
  * `albanian-technology-distribution/kesh/kesh-back`, takes ~26rem.
  */
 const PANEL = PAGE_FRAME;
-
-/** A zero is a fact, but it is never the fact being scanned for. */
-function Num({ value }: { value: number }) {
-  return <span className={value === 0 ? "text-fg-subtle" : "text-fg"}>{value}</span>;
-}
 
 /**
  * Ages render against the browser's clock, a second or so past the clock that
@@ -216,16 +210,9 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
   }
 
   return (
-    <main className="flex min-h-0 flex-1 flex-col">
-      {/*
-       * The page had no heading of any level. Its header is a counts line and
-       * the nav already marks the tab, so the root heading is `sr-only` rather
-       * than a visible second copy of the word "Settings".
-       */}
-      <h1 className="sr-only">Settings</h1>
-      <header className={PAGE_TOOLBAR}>
-        <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT}`}>
-          <span className="text-meta text-fg-muted">
+    <PageShell title="Settings">
+      <PageToolbar>
+        <ToolbarSummary>
             {settings.projects.length} tracked project
             {settings.projects.length === 1 ? "" : "s"}
             {" · "}
@@ -240,9 +227,8 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
                 </span>
               </>
             )}
-          </span>
-        </div>
-      </header>
+        </ToolbarSummary>
+      </PageToolbar>
 
       {/*
        * Scrolls on both axes. The horizontal one had to be declared: with only
@@ -252,7 +238,7 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
        * collapsed to 0px meanwhile. The region owns the scroll, `COLS` owns the
        * width it scrolls to. The prose above the table wraps as it always did.
        */}
-      <div className="min-h-0 flex-1 overflow-auto">
+      <main className="min-h-0 flex-1 overflow-auto">
         <p className={`${PANEL} px-4 pt-3 pb-1 text-body text-fg-muted`}>
           The config file holds only <code className="text-fg">statePath</code> — where the
           database lives. Which projects are tracked, and who the people are, is managed here in the
@@ -322,7 +308,7 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
         <div role="table" aria-label="Tracked projects">
           <div
             role="row"
-            className={`${PANEL} ${COLS} ${TABLE_HEADER} sticky top-0 z-10 border-b border-border-muted bg-surface text-label tracking-wide text-fg-muted uppercase backdrop-blur`}
+            className={`${PANEL} ${COLS} ${TABLE_HEAD}`}
           >
             {/* Two letters wide, so the header is a label and not a word. */}
             <span role="columnheader" aria-label="Forge" />
@@ -408,8 +394,8 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
                   2m21s each.
                 </span>
                 <span className="ml-auto flex items-center gap-2">
-                  <button
-                    type="button"
+                  <Button
+                    variant="danger"
                     disabled={busy === "purge"}
                     onClick={() =>
                       run("purge", async () => {
@@ -417,31 +403,24 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
                         return { kind: "purged", deleted };
                       })
                     }
-                    className={`${ROW_CONTROL} border-danger/60 bg-danger/20 text-danger hover:bg-danger/30 disabled:opacity-50`}
                   >
                     {busy === "purge" ? "deleting…" : "delete permanently"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPurging(false)}
-                    className={`${ROW_CONTROL} border-border text-fg-muted hover:border-fg-muted hover:text-fg`}
-                  >
-                    keep them
-                  </button>
+                  </Button>
+                  <Button onClick={() => setPurging(false)}>keep them</Button>
                 </span>
               </div>
             ) : (
-              <button
-                type="button"
+              <Button
+                variant="dangerGhost"
+                className="mt-2"
                 onClick={() => {
                   setPurging(true);
                   setFailed(null);
                   setSaid(null);
                 }}
-                className={`${ROW_CONTROL} mt-2 border-border text-fg-muted hover:border-danger/60 hover:text-danger`}
               >
                 purge untracked rows…
-              </button>
+              </Button>
             )}
 
             {failed !== null && failed.id === "purge" && (
@@ -449,8 +428,8 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
             )}
           </section>
         )}
-      </div>
-    </main>
+      </main>
+    </PageShell>
   );
 }
 
@@ -502,13 +481,9 @@ function AddProject({
           className={`${TOOLBAR_CONTROL} w-[26rem] max-w-full font-mono`}
         />
 
-        <button
-          type="submit"
-          disabled={busy || path.trim() === ""}
-          className={`${TOOLBAR_CONTROL} border-accent/60 bg-accent/15 text-accent hover:bg-accent/25 disabled:border-border disabled:bg-transparent disabled:text-fg-subtle`}
-        >
+        <Button type="submit" variant="quiet" size="toolbar" disabled={busy || path.trim() === ""}>
           {busy ? "adding…" : "add project"}
-        </button>
+        </Button>
       </div>
 
       {/* Verbatim, beside the input that caused it: the store's message names
@@ -539,8 +514,6 @@ function ProjectLine({
   onCancel: () => void;
   onRemove: () => void;
 }) {
-  const leaf = row.path.lastIndexOf("/") + 1;
-
   return (
     /* `presentation`, so the tint wrapper does not sit between the table and its
        rows: what it holds is one row, plus a second row while a removal is being
@@ -560,23 +533,18 @@ function ProjectLine({
       {/* Mono is scoped to the cells that hold a path, a count or an age. The
           controls in this row are chips, and a chip is the same chip here as it
           is on the roster — inheriting mono from the row made it a third thing. */}
-      <div role="row" className={`${COLS} ${TABLE_ROW} text-num`}>
+      <div role="row" className={`${COLS} ${TABLE_ROW} ${TABLE_ROW_HOVER} text-num`}>
         <span role="cell" className="font-mono text-fg-subtle">{providerLabel(row.provider)}</span>
 
-        {/* Split on the last slash so the informative end always renders: the
-            prefix absorbs the truncation, the leaf never does. */}
         <span
           role="cell"
-          className="flex min-w-0 items-baseline font-mono"
+          className="min-w-0"
           title={`${row.provider}:${row.path}`}
         >
-          <span className="min-w-0 shrink truncate text-meta text-fg-muted">{row.path.slice(0, leaf)}</span>
-          <span className="max-w-full shrink-0 truncate text-title text-fg">
-            {row.path.slice(leaf)}
-          </span>
+          <RepoPath path={row.path} />
         </span>
 
-        <span role="cell" className="text-right font-mono text-lead">
+        <span role="cell" className="text-right font-mono">
           <Num value={row.stored} />
         </span>
         <span role="cell" className="text-right font-mono">
@@ -601,21 +569,11 @@ function ProjectLine({
 
         <span role="cell" className="text-right">
           {confirming ? (
-            <button
-              type="button"
-              onClick={onCancel}
-              className={`${ROW_CONTROL} border-border text-fg-muted hover:border-fg-muted hover:text-fg`}
-            >
-              cancel
-            </button>
+            <Button onClick={onCancel}>cancel</Button>
           ) : (
-            <button
-              type="button"
-              onClick={onAsk}
-              className={`${ROW_CONTROL} border-border-muted text-fg-muted hover:border-attention/60 hover:text-attention`}
-            >
+            <Button variant="warnGhost" onClick={onAsk}>
               remove…
-            </button>
+            </Button>
           )}
         </span>
       </div>
@@ -653,14 +611,9 @@ function ProjectLine({
               control that no longer announces as a button is worse than an extra
               span. `ml-auto` moves with it, since the flex item is now the span. */}
           <span role="cell" className="ml-auto">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onRemove}
-              className={`${ROW_CONTROL} border-attention/60 bg-attention/15 text-attention hover:bg-attention/25 disabled:opacity-50`}
-            >
+            <Button variant="warn" disabled={busy} onClick={onRemove}>
               {busy ? "untracking…" : "untrack it"}
-            </button>
+            </Button>
           </span>
           {failed !== null && (
             <p role="cell" className="w-full font-mono text-meta text-danger">

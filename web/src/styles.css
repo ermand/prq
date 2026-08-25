@@ -98,12 +98,12 @@
   --text-display--line-height: 1.5;
   --text-display--font-weight: 500;
 
-  /** The one scannable thing in a row: a PR title, a person's name, a repo leaf. */
+  /** Page and section headings. Not a table row. */
   --text-title: 1rem;
   --text-title--line-height: 1.5;
   --text-title--font-weight: 600;
 
-  /** The leading number in a row or a stat block — a total, a median. */
+  /** A figure in a stat block — never a table cell. */
   --text-lead: 1rem;
   --text-lead--line-height: 1.5;
 

@@ -26,7 +26,7 @@
  *   with a bar chart implies a score whether or not one was intended.
  */
 
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import type { RepoInsight } from "../../../src/insights";
 import { relativeAge } from "../../../src/render";
@@ -35,12 +35,11 @@ import type { RepoDetailPayload } from "../server/census";
 import { setProjectActive } from "../server/settings";
 import { ActiveToggle } from "./active-toggle";
 import { Authors, NOT_A_SCORE, Reviewers } from "./repo-leaderboards";
+import { ACCESS_VARIANTS, RepoChips, RepoRoster } from "./access-prototype";
+import { PrototypeSwitcher } from "./prototype-switcher";
 import { Badge, providerLabel } from "./ui";
-import {
-  PAGE_FRAME,
-  PAGE_TOOLBAR,
-  TOOLBAR_CONTENT,
-} from "./system";
+import { BACK_LINK, PageToolbar } from "./chrome";
+import { PAGE_FRAME } from "./system";
 
 /**
  * Hours below two days, days above. 372 hours is a number nobody converts in
@@ -153,14 +152,13 @@ function Throughput({ insight }: { insight: RepoInsight }) {
 function Header({ detail, insight }: { detail: RepoDetailPayload; insight: RepoInsight }) {
   const now = new Date();
   return (
-    <header className={PAGE_TOOLBAR}>
-      <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT} gap-x-3`}>
+    <PageToolbar>
         <Link
           to="/repos"
           // Drops the project and keeps everything else: the filter that found
           // this project is what the reader wants to come back to.
           search={(prev) => ({ ...prev, r: undefined })}
-          className="text-meta text-fg-muted hover:text-accent"
+          className={BACK_LINK}
         >
           ← projects
         </Link>
@@ -199,8 +197,7 @@ function Header({ detail, insight }: { detail: RepoDetailPayload; insight: RepoI
             }
           />
         </span>
-      </div>
-    </header>
+    </PageToolbar>
   );
 }
 
@@ -291,59 +288,39 @@ function Band({
 }
 
 function Body({ insight }: { insight: RepoInsight }) {
+  const variant = useSearch({ from: "/repos" }).variant;
   const c = insight.counts;
   const topAuthor = insight.authors[0];
   const topReviewer = insight.reviewers[0];
-  // Concentration, stated rather than implied: "one person opened 45% of them"
-  // is the finding a bar chart only hints at.
   const share =
     topAuthor === undefined || c.total === 0
       ? null
       : Math.round((topAuthor.opened / c.total) * 100);
 
-  return (
-    <>
-      {/* The band that used to open the report — total, open, merged, closed,
-          authors as five `Stat`s — is gone: `Headline` states every one of those
-          figures above, and a page that says `268 merged` twice in one screen
-          teaches a reader to skim past both. */}
-      <Headline insight={insight} />
-
+  const peopleBand =
+    variant === "B" ? (
       <Band
-        question="How much of it lands, and how fast?"
+        question="Who's on this project?"
         answer={
           <>
-            {percent(insight.mergeRate)} of decided requests were merged — open ones
-            are undecided and stay out of that denominator. Half merge within{" "}
-            {duration(insight.medianHoursToMerge)}, but the slowest tenth take{" "}
-            {duration(insight.p90HoursToMerge)}.
+            {insight.authors.length + insight.reviewers.length === 0
+              ? "Nobody named in the census."
+              : "One roster: anyone who opened or reviewed a stored pull request."}{" "}
+            {NOT_A_SCORE}
           </>
         }
       >
-        {/* 20rem, not 16: "median → p90 to merge" and its value sat a few
-            pixels apart in the narrower column. */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[20rem_minmax(0,1fr)]">
-          <div className="space-y-3">
-            <Meter value={insight.mergeRate} label="merged of decided" tone="success" />
-            <div className="flex items-baseline justify-between text-meta">
-              <span className="text-fg-muted">median → p90 to merge</span>
-              <Speed insight={insight} />
-            </div>
-            <div className="flex items-baseline justify-between text-meta">
-              <span className="text-fg-muted">median size</span>
-              <span className="font-mono text-fg">
-                <span className="text-success">+{insight.medianAdditions}</span>{" "}
-                <span className="text-danger">−{insight.medianDeletions}</span>{" "}
-                <span className="text-fg-muted">
-                  in {insight.medianFiles} file{insight.medianFiles === 1 ? "" : "s"}
-                </span>
-              </span>
-            </div>
-          </div>
-          <Throughput insight={insight} />
-        </div>
+        <RepoRoster insight={insight} />
       </Band>
-
+    ) : variant === "C" ? (
+      <Band
+        question="Who's on this project?"
+        answer="Names as chips so a 40-person project still scans. Click through for their projects."
+      >
+        <RepoChips insight={insight} />
+      </Band>
+    ) : (
+      <>
       <Band
         question="Who writes it?"
         answer={
@@ -386,6 +363,47 @@ function Body({ insight }: { insight: RepoInsight }) {
           <Reviewers reviewers={insight.reviewers} max={10} />
         </div>
       </Band>
+      </>
+    );
+
+  return (
+    <>
+      <Headline insight={insight} />
+
+      <Band
+        question="How much of it lands, and how fast?"
+        answer={
+          <>
+            {percent(insight.mergeRate)} of decided requests were merged — open ones
+            are undecided and stay out of that denominator. Half merge within{" "}
+            {duration(insight.medianHoursToMerge)}, but the slowest tenth take{" "}
+            {duration(insight.p90HoursToMerge)}.
+          </>
+        }
+      >
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[20rem_minmax(0,1fr)]">
+          <div className="space-y-3">
+            <Meter value={insight.mergeRate} label="merged of decided" tone="success" />
+            <div className="flex items-baseline justify-between text-meta">
+              <span className="text-fg-muted">median → p90 to merge</span>
+              <Speed insight={insight} />
+            </div>
+            <div className="flex items-baseline justify-between text-meta">
+              <span className="text-fg-muted">median size</span>
+              <span className="font-mono text-fg">
+                <span className="text-success">+{insight.medianAdditions}</span>{" "}
+                <span className="text-danger">−{insight.medianDeletions}</span>{" "}
+                <span className="text-fg-muted">
+                  in {insight.medianFiles} file{insight.medianFiles === 1 ? "" : "s"}
+                </span>
+              </span>
+            </div>
+          </div>
+          <Throughput insight={insight} />
+        </div>
+      </Band>
+
+      {peopleBand}
 
       <Band
         question="What is stuck?"
@@ -427,6 +445,9 @@ export function RepoDetail({ detail }: { detail: RepoDetailPayload }) {
           <Body insight={insight} />
         </div>
       </div>
+      {import.meta.env.DEV ? (
+        <PrototypeSwitcher from="/repos" variants={ACCESS_VARIANTS} />
+      ) : null}
     </main>
   );
 }

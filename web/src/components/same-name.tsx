@@ -15,8 +15,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import type { PersonRow } from "../server/census";
 import { linkPerson } from "../server/settings";
-import { providerLabel } from "./ui";
-import { ROW_CONTROL } from "./system";
+import { Button, providerLabel } from "./ui";
 
 /**
  * Groups the visible roster by display name, case- and space-insensitively.
@@ -87,8 +86,8 @@ export function SameNameMerge({
 
   return (
     <span className="pointer-events-auto relative z-10 flex items-center gap-1.5">
-      <button
-        type="button"
+      <Button
+        variant="warn"
         onClick={merge}
         disabled={busy}
         title={
@@ -97,10 +96,9 @@ export function SameNameMerge({
             : `Same name — merge this into ${account.provider}:${account.username}, ` +
               `so one profile carries both accounts`
         }
-        className={`${ROW_CONTROL} border-attention/50 bg-attention/10 text-attention hover:border-attention hover:bg-attention/20 disabled:opacity-50`}
       >
         {busy ? "merging…" : "same name — merge"}
-      </button>
+      </Button>
       {error !== null && <span className="font-mono text-meta text-danger">{error}</span>}
     </span>
   );

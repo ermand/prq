@@ -10,7 +10,7 @@ import { Link } from "@tanstack/react-router";
 import { label, type Change } from "../../../src/changes";
 import { BUCKETS, bucketOf, type PullRequest } from "../../../src/domain";
 import { relativeAge } from "../../../src/render";
-import { Badge, providerLabel } from "./ui";
+import { Badge, Button, providerLabel } from "./ui";
 
 const STANDING: Record<PullRequest["standing"], string> = {
   mine: "I opened it",
@@ -35,30 +35,39 @@ export function Detail({
   pr,
   changes,
   now,
+  onClose,
 }: {
   pr: PullRequest;
   changes: Change[];
   now: Date;
+  onClose?: () => void;
 }) {
   const bucket = BUCKETS.find((b) => b.id === bucketOf(pr));
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="border-b border-border-muted p-4">
         {/* The panel is the safe place to reach the dashboards. The row itself
             already carries two targets that must not overlap — select, and leave
             for the forge — and a third inside it would be a nested anchor. */}
-        <div className="flex items-center gap-2 font-mono text-meta text-fg-muted">
-          <span>{providerLabel(pr.provider)}</span>
-          <Link
-            to="/repos"
-            search={{ r: `${pr.provider}:${pr.repo}` }}
-            title="This project's history"
-            className="truncate hover:text-accent hover:underline"
-          >
-            {pr.repo}
-          </Link>
-          <span className="text-fg-muted">#{pr.number}</span>
+        <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 font-mono text-meta text-fg-muted">
+            <span>{providerLabel(pr.provider)}</span>
+            <Link
+              to="/repos"
+              search={{ r: `${pr.provider}:${pr.repo}` }}
+              title="This project's history"
+              className="truncate hover:text-accent hover:underline"
+            >
+              {pr.repo}
+            </Link>
+            <span className="text-fg-muted">#{pr.number}</span>
+          </div>
+          {onClose !== undefined && (
+            <Button variant="ghost" size="row" id="board-detail-close" onClick={onClose} aria-label="Close detail">
+              close
+            </Button>
+          )}
         </div>
 
         {pr.url === null ? (

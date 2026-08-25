@@ -7,7 +7,7 @@
  * says something — a clean merge state and an absent CI run say nothing.
  */
 
-import type { ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
 import type { BucketId, Checks, MergeState, Verdict } from "../../../src/domain";
 
 export type Tone = "urgent" | "warn" | "good" | "bad" | "info" | "mute";
@@ -70,6 +70,58 @@ export function Pill({
   );
 }
 
+type ButtonVariant =
+  | "primary"
+  | "quiet"
+  | "secondary"
+  | "danger"
+  | "warn"
+  | "ghost"
+  | "dangerGhost"
+  | "warnGhost";
+
+const BTN_BASE =
+  "inline-flex items-center justify-center rounded-md font-sans text-chip leading-none transition-colors disabled:cursor-not-allowed disabled:opacity-50";
+const BTN_SIZE = {
+  toolbar: "h-8 px-3",
+  row: "h-7 px-2",
+} as const;
+const BTN_SKIN: Record<ButtonVariant, string> = {
+  primary:
+    "border border-accent-emphasis bg-accent-emphasis text-white hover:bg-accent hover:text-canvas",
+  quiet:
+    "border border-accent/60 bg-accent/15 text-accent hover:bg-accent/25 disabled:border-border disabled:bg-transparent disabled:text-fg-subtle disabled:opacity-100",
+  secondary:
+    "border border-border bg-transparent text-fg-muted hover:border-fg-muted hover:text-fg",
+  danger: "border border-danger/60 bg-danger/20 text-danger hover:bg-danger/30",
+  warn: "border border-attention/60 bg-attention/15 text-attention hover:bg-attention/25",
+  ghost:
+    "border border-transparent bg-transparent text-fg-muted hover:border-border hover:bg-surface hover:text-fg",
+  dangerGhost:
+    "border border-border bg-transparent text-fg-muted hover:border-danger/60 hover:text-danger",
+  warnGhost:
+    "border border-border-muted bg-transparent text-fg-muted hover:border-attention/60 hover:text-attention",
+};
+
+export function Button({
+  variant = "secondary",
+  size = "row",
+  className,
+  type = "button",
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: ButtonVariant;
+  size?: "toolbar" | "row";
+}) {
+  return (
+    <button
+      type={type}
+      className={`${BTN_BASE} ${BTN_SIZE[size]} ${BTN_SKIN[variant]}${className ? ` ${className}` : ""}`}
+      {...props}
+    />
+  );
+}
+
 /** Ordered by urgency, matching the bucket order in `domain.ts`. */
 export const BUCKET_TONE: Record<BucketId, { bar: string; dot: string }> = {
   1: { bar: "bg-attention", dot: "bg-attention" },
@@ -104,4 +156,34 @@ export function mergeBadge(m: MergeState): { tone: Tone; text: string } | null {
 
 export function providerLabel(provider: string): string {
   return provider === "gitlab" ? "gl" : "gh";
+}
+
+/** A table number. One size; a zero is muted, never shrunk. */
+export function Num({ value }: { value: number }) {
+  return <span className={value === 0 ? "text-fg-subtle" : "text-fg"}>{value}</span>;
+}
+
+/**
+ * A forge path as one line of type. Prefix and leaf share a size; colour
+ * marks the informative end. Truncation eats the prefix first so
+ * `kesh-back` never becomes `kesh-b…`.
+ */
+export function RepoPath({
+  path,
+  className = "text-body",
+}: {
+  path: string;
+  className?: string;
+}) {
+  const cut = path.lastIndexOf("/");
+  const prefix = cut === -1 ? "" : path.slice(0, cut + 1);
+  const leaf = cut === -1 ? path : path.slice(cut + 1);
+  return (
+    <span className={`flex min-w-0 shrink items-baseline font-mono ${className}`}>
+      {prefix !== "" && (
+        <span className="min-w-0 shrink truncate text-fg-muted">{prefix}</span>
+      )}
+      <span className="max-w-full shrink-0 truncate text-fg">{leaf}</span>
+    </span>
+  );
 }

@@ -4,9 +4,8 @@
  * The driver's roster is mostly forge logins — `kaziu`, `bbregu141`,
  * `luisalla-art`, `maksimiliano.bajo` — and none of those is a person's name.
  * Naming 29 of them by opening 29 profiles is the wrong shape, so the same
- * control has to work inline in a list row and on a heading. A person's name is
- * one role — `text-title` — so both callers now pass the same size and weight,
- * and the class stays a prop only because the colour is theirs to choose.
+ * control has to work inline in a list row and on a heading. The class is a
+ * prop because a roster row is `text-body` and a profile heading is `text-title`.
  *
  * Three details are deliberate.
  *
@@ -29,6 +28,7 @@
 import { useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { clearPersonName, renamePerson } from "../server/settings";
+import { Button } from "./ui";
 import { ROW_CONTROL } from "./system";
 
 /**
@@ -162,32 +162,21 @@ export function NameEditor({
         }}
         className={`${ROW_CONTROL} w-44 border-accent-emphasis bg-surface text-fg placeholder:text-fg-subtle focus:border-accent disabled:opacity-50`}
       />
-      <button
-        type="button"
-        onClick={save}
-        disabled={busy}
-        className={`${ROW_CONTROL} border-accent-emphasis bg-accent-emphasis text-white hover:bg-accent hover:text-canvas disabled:opacity-50`}
-      >
+      <Button variant="primary" onClick={save} disabled={busy}>
         save
-      </button>
-      <button
-        type="button"
-        onClick={close}
-        disabled={busy}
-        className={`${ROW_CONTROL} border-border text-fg-muted hover:border-fg-muted hover:text-fg disabled:opacity-50`}
-      >
+      </Button>
+      <Button onClick={close} disabled={busy}>
         esc
-      </button>
+      </Button>
       {named && (
-        <button
-          type="button"
+        <Button
+          variant="dangerGhost"
           onClick={clear}
           disabled={busy}
           title={`Drop the stored name; the display falls back to "${fallback}".`}
-          className={`${ROW_CONTROL} border-border text-fg-muted hover:border-danger hover:text-danger disabled:opacity-50`}
         >
           clear
-        </button>
+        </Button>
       )}
       {error !== null && (
         <span className="w-full font-mono text-meta leading-relaxed text-danger">{error}</span>

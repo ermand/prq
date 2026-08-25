@@ -24,7 +24,7 @@
  * confirmation dialog.
  */
 
-import { Link, useRouter } from "@tanstack/react-router";
+import { Link, useRouter, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { isBot } from "../../../src/census";
 import type { PersonInsight } from "../../../src/insights";
@@ -33,15 +33,11 @@ import type { LinkableIdentity } from "../server/settings";
 import { getLinkable, linkPerson, unlinkAccount } from "../server/settings";
 import { MonthBars, Meter, Stat } from "./chart";
 import { NameEditor } from "./name-editor";
-import { Badge, providerLabel } from "./ui";
-import {
-  PAGE_FRAME,
-  PAGE_TOOLBAR,
-  ROW_CONTROL,
-  SUBTABLE_ROW,
-  TOOLBAR_CONTENT,
-  TOOLBAR_CONTROL,
-} from "./system";
+import { Badge, Button, providerLabel } from "./ui";
+import { FORGE_VARIANTS, ForgeVariantA, ForgeVariantB, ForgeVariantC } from "./forge-link-prototype";
+import { PrototypeSwitcher } from "./prototype-switcher";
+import { BACK_LINK, EmptyCentered, FilterSearch, PageToolbar } from "./chrome";
+import { PAGE_FRAME } from "./system";
 
 /** Thousands separators without `toLocaleString`, whose grouping is a locale. */
 const num = (n: number) => n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -68,14 +64,14 @@ export function PersonProfile({ profile }: { profile: PersonDetailPayload }) {
 
   if (person === null) {
     return (
-      <main className="flex min-h-0 flex-1 items-center justify-center">
-        {/* Still the People page, and it needs a root heading like the rest. */}
-        <h1 className="sr-only">People</h1>
-        <p className="max-w-md text-center text-body leading-relaxed text-fg-muted">
-          No such person. Identities come from the census and from configured
-          aliases — <Link to="/people" search={{}} className="text-accent hover:text-fg">back to the roster</Link>.
-        </p>
-      </main>
+      <EmptyCentered title="People">
+        No such person. Identities come from the census and from configured
+        aliases —{" "}
+        <Link to="/people" search={{}} className="text-accent hover:text-fg">
+          back to the roster
+        </Link>
+        .
+      </EmptyCentered>
     );
   }
 
@@ -87,13 +83,8 @@ export function PersonProfile({ profile }: { profile: PersonDetailPayload }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className={PAGE_TOOLBAR}>
-        <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT} gap-x-3`}>
-          <Link
-            to="/people"
-            search={{}}
-            className="text-meta text-fg-muted hover:text-fg"
-          >
+      <PageToolbar>
+          <Link to="/people" search={{}} className={BACK_LINK}>
             ← people
           </Link>
           {/*
@@ -114,8 +105,7 @@ export function PersonProfile({ profile }: { profile: PersonDetailPayload }) {
             <Badge tone="info">{person.aliases.length} forges</Badge>
           )}
           <span className="ml-auto font-mono text-meta text-fg-muted">{person.id}</span>
-        </div>
-      </header>
+      </PageToolbar>
 
       <main className="min-h-0 flex-1 overflow-y-auto">
         {/*
@@ -131,6 +121,9 @@ export function PersonProfile({ profile }: { profile: PersonDetailPayload }) {
           <Reviews person={person} />
         </div>
       </main>
+      {import.meta.env.DEV ? (
+        <PrototypeSwitcher from="/people" variants={FORGE_VARIANTS} />
+      ) : null}
     </div>
   );
 }
@@ -221,13 +214,11 @@ function Identity({
                 )}
               </span>
             ))}
-            <button
-              type="button"
-              className={`${ROW_CONTROL} border-border text-fg-muted hover:border-accent hover:text-accent disabled:opacity-50`}
+            <Button
               onClick={() => (candidates === null ? void openPicker() : setCandidates(null))}
             >
               {loading ? "loading…" : candidates === null ? "link an account" : "close"}
-            </button>
+            </Button>
           </div>
         </div>
         <Stat label="first seen" value={day(person.firstSeen)} />
@@ -314,12 +305,11 @@ function LinkPicker({
   return (
     <div className="mt-3 rounded border border-border-muted bg-canvas p-2">
       <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="search"
+        <FilterSearch
           value={needle}
           placeholder="filter identities"
-          className={`${TOOLBAR_CONTROL} w-48`}
-          onChange={(e) => setNeedle(e.target.value)}
+          label="Filter identities"
+          onChange={setNeedle}
         />
         <span className="text-meta text-fg-muted">
           {ordered.length} of {candidates.length} — linking folds the one you pick into
@@ -354,13 +344,9 @@ function LinkPicker({
                 </Badge>
               ))}
             </span>
-            <button
-              type="button"
-              className={`${ROW_CONTROL} border-accent-emphasis bg-accent-emphasis text-white hover:bg-accent hover:text-canvas disabled:opacity-50`}
-              onClick={() => onPick(candidate)}
-            >
+            <Button variant="primary" disabled={busy} onClick={() => onPick(candidate)}>
               link
-            </button>
+            </Button>
           </li>
         ))}
         {ordered.length === 0 && (
@@ -423,108 +409,13 @@ function Wrote({ person, bot }: { person: PersonInsight; bot: boolean }) {
 }
 
 function Repos({ person }: { person: PersonInsight }) {
+  const variant = useSearch({ from: "/people" }).variant;
   if (person.repos.length === 0) {
     return <p className="mt-4 text-body text-fg-subtle">No pull requests and no reviews.</p>;
   }
-
-  return (
-    /*
-     * Roles rather than a `<table>`: the header and the rows agree on column
-     * widths through shared flex classes, and swapping in table elements would
-     * mean re-expressing every one of them as a `<col>`. This wrapper already
-     * parents both the header row and the list, so it is the table and nothing
-     * new is introduced. No `aria-rowcount`: nothing filters this list, so the
-     * rows in the DOM are all the rows there are.
-     */
-    <div role="table" aria-label="Projects this person worked on" className="mt-4">
-      <div
-        role="row"
-        className="flex items-center gap-3 border-b border-border-muted pb-1 text-label tracking-wide text-fg-muted uppercase"
-      >
-        <span role="columnheader" className="min-w-0 flex-1">project</span>
-        <span role="columnheader" className="w-16 shrink-0 text-right">opened</span>
-        <span role="columnheader" className="w-16 shrink-0 text-right">merged</span>
-        <span role="columnheader" className="w-16 shrink-0 text-right">closed</span>
-        <span role="columnheader" className="w-16 shrink-0 text-right">reviews</span>
-        <span role="columnheader" className="w-20 shrink-0 text-right">+lines</span>
-        <span role="columnheader" className="w-20 shrink-0 text-right">−lines</span>
-      </div>
-      {/* `presentation` on the list and its items so the rows flatten up to the
-          table instead of arriving wrapped in list semantics. */}
-      <ul role="presentation">
-        {person.repos.map((repo) => (
-          <li role="presentation" key={`${repo.provider}:${repo.repo}`}>
-            {/*
-             * The link used to be the row itself. A `role="row"` on an anchor
-             * takes the link role away, and cells nested inside an anchor are no
-             * longer children of the row — so this became the stretched-overlay
-             * shape the roster and the project list already use: the row is a
-             * `div`, the link covers it, and the cells it sits under are inert.
-             */}
-            <div
-              role="row"
-              className={`${SUBTABLE_ROW} relative flex items-center gap-3 border-b border-border-muted hover:bg-surface`}
-            >
-              <span
-                role="cell"
-                className="pointer-events-none flex min-w-0 flex-1 items-center gap-1.5"
-              >
-                <Link
-                  to="/repos"
-                  search={{ r: `${repo.provider}:${repo.repo}` }}
-                  aria-label={`Open ${repo.provider}:${repo.repo}`}
-                  className="pointer-events-auto absolute inset-0"
-                />
-                <span className="font-mono text-meta text-fg-subtle">
-                  {providerLabel(repo.provider)}
-                </span>
-                <span className="truncate text-title text-fg">{repo.repo}</span>
-              </span>
-              <span
-                role="cell"
-                className="pointer-events-none w-16 shrink-0 text-right font-mono text-num text-fg"
-              >
-                {num(repo.opened)}
-              </span>
-              <span
-                role="cell"
-                className="pointer-events-none w-16 shrink-0 text-right font-mono text-num text-fg-muted"
-              >
-                {num(repo.merged)}
-              </span>
-              <span
-                role="cell"
-                className="pointer-events-none w-16 shrink-0 text-right font-mono text-num text-fg-muted"
-              >
-                {num(repo.closed)}
-              </span>
-              {/* A project somebody only reviews in is still a project they work
-                  on. Without this the roster counted three and the profile
-                  listed two, for the same person. */}
-              <span
-                role="cell"
-                className="pointer-events-none w-16 shrink-0 text-right font-mono text-num text-accent"
-              >
-                {repo.reviews === 0 ? "—" : num(repo.reviews)}
-              </span>
-              <span
-                role="cell"
-                className="pointer-events-none w-20 shrink-0 text-right font-mono text-num text-success"
-              >
-                {num(repo.additions)}
-              </span>
-              <span
-                role="cell"
-                className="pointer-events-none w-20 shrink-0 text-right font-mono text-num text-danger"
-              >
-                {num(repo.deletions)}
-              </span>
-            </div>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
+  if (variant === "B") return <ForgeVariantB person={person} />;
+  if (variant === "C") return <ForgeVariantC person={person} />;
+  return <ForgeVariantA person={person} />;
 }
 
 function Reviews({ person }: { person: PersonInsight }) {

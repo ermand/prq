@@ -28,6 +28,7 @@ import {
   checksBadge,
   mergeBadge,
   providerLabel,
+  RepoPath,
   verdictBadge,
 } from "./ui";
 
@@ -36,18 +37,8 @@ const FORGE: Record<PullRequest["provider"], string> = {
   gitlab: "GitLab",
 };
 
-/**
- * A repository path split so the informative end always renders.
- * `a/b/kesh-back` -> prefix `a/b/`, leaf `kesh-back`.
- */
-function repoPrefix(repo: string): string {
-  const cut = repo.lastIndexOf("/");
-  return cut === -1 ? "" : repo.slice(0, cut + 1);
-}
-
-function repoLeaf(repo: string): string {
-  const cut = repo.lastIndexOf("/");
-  return cut === -1 ? repo : repo.slice(cut + 1);
+export function boardRowId(prId: string): string {
+  return `prq-row-${prId.replace(/[^A-Za-z0-9_-]/g, "_")}`;
 }
 
 export function Row({
@@ -68,7 +59,8 @@ export function Row({
 
   return (
     <div
-      className={`flex items-stretch border-l-2 transition-colors ${
+      id={boardRowId(pr.id)}
+      className={`flex scroll-mt-8 items-stretch border-l-2 transition-colors ${
         selected
           ? "border-l-accent bg-accent/10"
           : moved
@@ -78,9 +70,23 @@ export function Row({
     >
       <Link
         to="/"
-        search={(prev) => ({ q: prev.q, flat: prev.flat, pr: pr.id })}
+        search={(prev) => ({
+          // Restate every board filter. Spreading `prev` used to drop `changed`
+          // / `prov` / `nodraft` because this callback only named three keys —
+          // selecting a row silently cleared the toolbar.
+          q: prev.q,
+          flat: prev.flat,
+          changed: prev.changed,
+          prov: prev.prov,
+          nodraft: prev.nodraft,
+          variant: prev.variant,
+          pr: selected ? undefined : pr.id,
+        })}
         resetScroll={false}
-        className={`${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 pl-3 hover:bg-surface lg:flex-nowrap`}
+        aria-current={selected ? "true" : undefined}
+        className={`${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 pl-3 lg:flex-nowrap ${
+          selected ? "hover:bg-accent/15" : "hover:bg-surface"
+        }`}
       >
         {/* Fixed column so the numbers line up down the list.
 
@@ -93,17 +99,12 @@ export function Row({
             exactly the part that tells `kesh-back` from `kesh-front`. */}
         <span
           title={pr.repo}
-          className="flex shrink-0 items-baseline gap-1.5 font-mono text-meta text-fg-muted lg:w-[14rem] xl:w-[18rem] 2xl:w-[22rem]"
+          className="flex shrink-0 items-baseline gap-1.5 font-mono text-meta text-fg-muted lg:w-[14rem]"
         >
           <span className="shrink-0 text-fg-subtle">
             {providerLabel(pr.provider)}
           </span>
-          {/* `shrink` without grow: as `flex-1` the prefix stretched and left a
-              gap in the middle of short paths, `nebulaltd/    oddsy-gateway`. */}
-          <span className="flex min-w-0 shrink items-baseline">
-            <span className="min-w-0 shrink truncate">{repoPrefix(pr.repo)}</span>
-            <span className="max-w-full shrink-0 truncate">{repoLeaf(pr.repo)}</span>
-          </span>
+          <RepoPath path={pr.repo} className="min-w-0 shrink text-meta" />
           <span className="shrink-0 text-fg-muted">#{pr.number}</span>
         </span>
 
@@ -116,11 +117,7 @@ export function Row({
               draft
             </span>
           )}
-          <span
-            className={`truncate text-title ${selected ? "text-white" : "text-fg"}`}
-          >
-            {pr.title}
-          </span>
+          <span className="truncate text-body text-fg">{pr.title}</span>
         </span>
 
         <span className="flex shrink-0 flex-wrap items-center gap-1.5 lg:mr-auto">
@@ -204,7 +201,7 @@ function OpenOnForge({ pr }: { pr: PullRequest }) {
       aria-label={`Open ${where}`}
       className="flex w-11 shrink-0 items-center justify-center border-l border-border-muted text-fg-muted transition-colors hover:bg-accent/20 hover:text-accent focus-visible:bg-accent/20 focus-visible:text-accent"
     >
-      <span aria-hidden="true" className="text-title leading-none">
+      <span aria-hidden="true" className="text-body leading-none">
         ↗
       </span>
     </a>

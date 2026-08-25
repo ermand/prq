@@ -43,6 +43,8 @@ export interface BoardSearch {
   changed?: boolean;
   prov?: "github" | "gitlab";
   nodraft?: boolean;
+  /** PROTOTYPE — A scan, B inbox, C pulse. Absent is A. */
+  variant?: "B" | "C";
 }
 
 export const Route = createFileRoute("/")({
@@ -63,6 +65,7 @@ export const Route = createFileRoute("/")({
     prov:
       search.prov === "github" || search.prov === "gitlab" ? search.prov : undefined,
     nodraft: search.nodraft === true || search.nodraft === "true" ? true : undefined,
+    variant: search.variant === "B" || search.variant === "C" ? search.variant : undefined,
   }),
   loader: () => getBoard(),
   component: Board,
@@ -70,7 +73,7 @@ export const Route = createFileRoute("/")({
 
 function Board() {
   const board = Route.useLoaderData();
-  const { q, flat, pr: selectedId, changed, prov, nodraft } = Route.useSearch();
+  const { q, flat, pr: selectedId, changed, prov, nodraft, variant } = Route.useSearch();
   const navigate = Route.useNavigate();
   const router = useRouter();
 
@@ -98,6 +101,8 @@ function Board() {
       (changed !== true || (changesByPr.get(pr.id)?.length ?? 0) > 0),
   );
   const selected = board.prs.find((pr) => pr.id === selectedId) ?? null;
+  const buckets = flat ? null : groupIntoBuckets(visible);
+  const ordered = flat ? flatten(visible) : buckets!.flatMap((bucket) => bucket.items);
 
   /**
    * Every link below spreads this. The router requires a **total** search
@@ -134,49 +139,118 @@ function Board() {
   // otherwise be reported twice with the same words.
   const failures = [...new Set([...board.failures, ...scanFailures])];
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/*
-       * The page had no `<h1>` — it started at the bucket `<h2>` — and the
-       * nav already says which tab is active, so a visible title would be
-       * duplicated chrome above a header that spends its width on counts.
-       * `sr-only` gives the document a root heading without taking a pixel.
-       */}
-      <h1 className="sr-only">Board</h1>
-      <header className={PAGE_TOOLBAR}>
-        <div className={`${TOOLBAR_CONTENT} px-4`}>
-          <span className="text-meta text-fg-muted">
-            {board.viewer === "" ? "not synced" : board.viewer}
-            {" · "}
-            {board.prs.length} open
-            {" · "}
-            {board.projects.length} project{board.projects.length === 1 ? "" : "s"}
-            {board.lastSync !== null && (
-              <> {" · "}synced {relativeAge(board.lastSync, now)} ago</>
-            )}
-          </span>
+  useEffect(() => {
+    if (selectedId === undefined) return;
+    document.getElementById(boardRowId(selectedId))?.scrollIntoView({ block: "nearest" });
+  }, [selectedId]);
 
-          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-            <input
-              type="search"
-              value={filter}
-              placeholder="Filter pull requests"
-              aria-label="Filter pull requests"
-              onChange={(e) =>
-                navigate({
-                  search: { ...search, q: e.target.value || undefined },
-                  replace: true,
-                  resetScroll: false,
-                })
-              }
-              className={`${TOOLBAR_CONTROL} w-48`}
-            />
+  useEffect(() => {
+    if (variant === "B" || variant === "C") return;
+    function onKey(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target;
+      if (
+        t instanceof HTMLElement &&
+        (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)
+      ) {
+        return;
+      }
+      const ids = ordered.map((pr) => pr.id);
+      const at = selectedId === undefined ? -1 : ids.indexOf(selectedId);
+
+      if (e.key === "j" || e.key === "k") {
+        e.preventDefault();
+        if (ids.length === 0) return;
+        const idx =
+          e.key === "j"
+            ? at === -1
+              ? 0
+              : Math.min(ids.length - 1, at + 1)
+            : at === -1
+              ? 0
+              : Math.max(0, at - 1);
+        const id = ids[idx];
+        if (id !== undefined) {
+          void navigate({
+            search: { ...search, pr: id },
+            replace: true,
+            resetScroll: false,
+          });
+        }
+        return;
+      }
+      if (e.key === "Escape" && selectedId !== undefined) {
+        e.preventDefault();
+        closeDetail();
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        document.getElementById("board-filter")?.focus();
+        return;
+      }
+      if (e.key === "o" && selected?.url) {
+        e.preventDefault();
+        window.open(selected.url, "_blank", "noopener,noreferrer");
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [ordered, selectedId, selected, search, navigate, variant]);
+
+  return (
+    <>
+      {variant === "B" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <h1 className="sr-only">Board</h1>
+          <VariantB prs={board.prs} changesByPr={changesByPr} now={now} />
+        </div>
+      ) : variant === "C" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <h1 className="sr-only">Board</h1>
+          <VariantC
+            prs={board.prs}
+            changes={board.changes}
+            changesByPr={changesByPr}
+            now={now}
+          />
+        </div>
+      ) : (
+    <PageShell title="Board">
+      <PageToolbar>
+        <ToolbarSummary>
+          {board.viewer === "" ? "not synced" : board.viewer}
+          {" · "}
+          {board.prs.length} open
+          {" · "}
+          {board.projects.length} project{board.projects.length === 1 ? "" : "s"}
+          {board.lastSync !== null && (
+            <> {" · "}synced {relativeAge(board.lastSync, now)} ago</>
+          )}
+        </ToolbarSummary>
+
+        <ToolbarActions>
+          <FilterSearch
+            id="board-filter"
+            value={filter}
+            placeholder="Filter pull requests"
+            label="Filter pull requests"
+            onChange={(q) =>
+              void navigate({
+                search: { ...search, q: q || undefined },
+                replace: true,
+                resetScroll: false,
+              })
+            }
+          />
 
             <Link
               to="/"
               search={{ ...search, changed: changed ? undefined : true }}
               resetScroll={false}
               title="Only rows that moved since the last sync — the TUI's `c`"
+              aria-current={changed === true ? "true" : undefined}
+              className="rounded-md"
             >
               <Pill active={changed === true}>changed</Pill>
             </Link>
@@ -190,6 +264,8 @@ function Board() {
               }}
               resetScroll={false}
               title="Filter by forge"
+              aria-current={prov !== undefined ? "true" : undefined}
+              className="rounded-md"
             >
               <Pill active={prov !== undefined}>
                 {prov === undefined ? "forge" : prov === "github" ? "gh" : "gl"}
@@ -201,6 +277,8 @@ function Board() {
               search={{ ...search, nodraft: nodraft ? undefined : true }}
               resetScroll={false}
               title="Hide drafts"
+              aria-current={nodraft === true ? "true" : undefined}
+              className="rounded-md"
             >
               <Pill active={nodraft === true}>no drafts</Pill>
             </Link>
@@ -272,10 +350,10 @@ function Board() {
               ))}
             </ul>
           ) : (
-            groupIntoBuckets(visible).map((bucket) => (
+            buckets!.map((bucket) => (
               <section key={bucket.id}>
                 <div
-                  className={`${TABLE_HEADER} sticky top-0 z-10 flex items-center gap-2 border-y border-border-muted bg-surface px-3 backdrop-blur`}
+                  className={`${TABLE_HEADER} sticky top-0 z-10 flex items-center gap-2 border-b border-border-muted bg-surface`}
                 >
                   <span
                     aria-hidden="true"
@@ -316,34 +394,103 @@ function Board() {
             ))
           )}
         </main>
-
-        <aside className="hidden w-[22rem] shrink-0 overflow-y-auto border-l border-border-muted bg-surface lg:block xl:w-[26rem] 2xl:w-[30rem]">
-          {selected === null ? (
-            <p className="p-4 text-body text-fg-muted">
-              Select a row to see its reviewers, stack, and what changed.
-            </p>
-          ) : (
-            <Detail
-              pr={selected}
-              changes={changesByPr.get(selected.id) ?? []}
-              now={now}
-            />
-          )}
-        </aside>
       </div>
-    </div>
+
+      <DetailDrawer selected={selected} now={now} changesByPr={changesByPr} onClose={closeDetail} />
+    </PageShell>
+      )}
+      {import.meta.env.DEV ? (
+        <PrototypeSwitcher from="/" variants={BOARD_VARIANTS} />
+      ) : null}
+    </>
   );
 }
 
 function Empty({ synced, filtered }: { synced: boolean; filtered: boolean }) {
   if (filtered) {
-    return <p className="p-4 text-body text-fg-muted">Nothing matches that filter.</p>;
+    return (
+      <p role="status" className="py-8 text-body text-fg-muted">
+        Nothing matches that filter.
+      </p>
+    );
   }
   return (
-    <p className="p-4 text-body text-fg-muted">
+    <p role="status" className="py-8 text-body text-fg-muted">
       {synced
         ? "Nothing open concerns you."
         : "Nothing stored yet — press sync to fetch the first baseline."}
     </p>
+  );
+}
+
+const DRAWER_MS = 200;
+
+/**
+ * Overlays the list instead of stealing a column from it. An empty pane sitting
+ * in the layout is what made Scan feel wider than every other page; GitHub's
+ * issue list does the same trick — the table keeps its width, the panel arrives
+ * from the right only after a row is chosen.
+ */
+function DetailDrawer({
+  selected,
+  now,
+  changesByPr,
+  onClose,
+}: {
+  selected: PullRequest | null;
+  now: Date;
+  changesByPr: Map<string, Change[]>;
+  onClose: () => void;
+}) {
+  const [pr, setPr] = useState(selected);
+  const [open, setOpen] = useState(selected !== null);
+
+  useEffect(() => {
+    if (selected !== null) {
+      setPr(selected);
+      const frame = requestAnimationFrame(() => setOpen(true));
+      return () => cancelAnimationFrame(frame);
+    }
+    setOpen(false);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const t = window.setTimeout(() => setPr(null), reduce ? 0 : DRAWER_MS);
+    return () => window.clearTimeout(t);
+  }, [selected]);
+
+  useEffect(() => {
+    if (!open) return;
+    document.getElementById("board-detail-close")?.focus();
+  }, [open]);
+
+  const shown = selected ?? pr;
+  if (shown === null) return null;
+
+  return (
+    <>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Close detail"
+        onClick={onClose}
+        className={`fixed inset-0 top-12 z-30 bg-canvas-inset/70 motion-safe:transition-opacity motion-safe:duration-200 ${
+          open ? "opacity-100" : "opacity-0"
+        }`}
+      />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={shown.title}
+        className={`fixed inset-y-0 right-0 top-12 z-40 flex w-full max-w-[28rem] flex-col overflow-y-auto border-l border-border-muted bg-surface motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-out ${
+          open ? "translate-x-0" : "translate-x-full"
+        }`}
+      >
+        <Detail
+          pr={shown}
+          changes={changesByPr.get(shown.id) ?? []}
+          now={now}
+          onClose={onClose}
+        />
+      </aside>
+    </>
   );
 }

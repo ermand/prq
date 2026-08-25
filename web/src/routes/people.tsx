@@ -13,6 +13,7 @@
  */
 
 import { createFileRoute } from "@tanstack/react-router";
+import { EmptyCentered } from "../components/chrome";
 import { PersonProfile } from "../components/person-profile";
 import { PeopleList } from "../components/people-list";
 import { getPeople, getPerson } from "../server/census";
@@ -25,6 +26,8 @@ export interface PeopleSearch {
   bots?: boolean;
   /** Reveal people marked inactive. Their numbers were never withheld. */
   inactive?: boolean;
+  /** PROTOTYPE — A edge ↗, B name is forge, C two verbs. Absent is A. */
+  variant?: "B" | "C";
 }
 
 export const Route = createFileRoute("/people")({
@@ -37,6 +40,7 @@ export const Route = createFileRoute("/people")({
     // Inactive people are hidden by default too, and for the same reason: the
     // roster answers "who is on the team", not "who ever committed".
     inactive: search.inactive === true || search.inactive === "true" ? true : undefined,
+    variant: search.variant === "B" || search.variant === "C" ? search.variant : undefined,
   }),
   loaderDeps: ({ search }) => ({ id: search.id }),
   loader: async ({ deps }) => ({
@@ -52,16 +56,11 @@ function People() {
 
   if (people.empty) {
     return (
-      <main className="flex min-h-0 flex-1 items-center justify-center">
-        {/* The roster and the profile carry their own `<h1>`; this branch is
-            still the People page, so it needs one too. */}
-        <h1 className="sr-only">People</h1>
-        <p className="max-w-md text-center text-body leading-relaxed text-fg-muted">
-          No census yet. Run <code className="text-fg">prq census</code> first —
-          contributors are derived from stored history, and the board's sync only ever
-          sees pull requests that involve you.
-        </p>
-      </main>
+      <EmptyCentered title="People">
+        No census yet. Run <code className="text-fg">prq census</code> first —
+        contributors are derived from stored history, and the board's sync only ever
+        sees pull requests that involve you.
+      </EmptyCentered>
     );
   }
 

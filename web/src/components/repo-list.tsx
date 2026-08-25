@@ -19,14 +19,20 @@ import { relativeAge } from "../../../src/render";
 import type { RepoRow, ReposPayload } from "../server/census";
 import { setProjectActive } from "../server/settings";
 import { ActiveToggle } from "./active-toggle";
-import { Badge, providerLabel } from "./ui";
+import { Badge, Num, providerLabel, RepoPath } from "./ui";
+import {
+  EmptyState,
+  FilterSearch,
+  PageShell,
+  PageToolbar,
+  ToolbarActions,
+  ToolbarSummary,
+} from "./chrome";
 import {
   PAGE_FRAME,
-  PAGE_TOOLBAR,
-  TABLE_HEADER,
+  TABLE_HEAD,
   TABLE_ROW,
-  TOOLBAR_CONTENT,
-  TOOLBAR_CONTROL,
+  TABLE_ROW_HOVER,
 } from "./system";
 
 /**
@@ -47,13 +53,6 @@ import {
  */
 const COLS =
   "grid min-w-[48rem] grid-cols-[2.5rem_minmax(0,1fr)_4rem_3.5rem_4.5rem_3.5rem_4rem_4rem_4.5rem_5rem] items-center gap-x-3 px-4";
-
-/** A zero is a fact, but it is never the fact being scanned for. */
-function Num({ value }: { value: number }) {
-  return (
-    <span className={value === 0 ? "text-fg-subtle" : "text-fg"}>{value}</span>
-  );
-}
 
 /**
  * Ages are rendered against the browser's clock, which is a second or so past
@@ -86,17 +85,9 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
   const clipped = repos.repos.filter((row) => row.truncated).length;
 
   return (
-    <main className="flex min-h-0 flex-1 flex-col">
-      {/*
-       * The page had no heading of any level. The header below spends its width
-       * on totals rather than a title, and the nav already marks the tab, so a
-       * visible title would be duplicated chrome — `sr-only` gives the document
-       * its root heading without changing a pixel.
-       */}
-      <h1 className="sr-only">Projects</h1>
-      <header className={PAGE_TOOLBAR}>
-        <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT}`}>
-          <span className="text-body text-fg-muted">
+    <PageShell title="Projects">
+      <PageToolbar>
+        <ToolbarSummary>
             {repos.repos.length} project{repos.repos.length === 1 ? "" : "s"}
             {" · "}
             <span className="text-fg">{repos.totals.total}</span> pull requests
@@ -113,9 +104,9 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
                 </span>
               </>
             )}
-          </span>
+        </ToolbarSummary>
 
-          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+          <ToolbarActions>
             {broken > 0 && (
               <Badge tone="bad" title="These projects hold whatever was read before the error">
                 {broken} census failure{broken === 1 ? "" : "s"}
@@ -126,23 +117,20 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
                 {clipped} truncated
               </Badge>
             )}
-            <input
-              type="search"
+            <FilterSearch
               value={q ?? ""}
               placeholder="Filter projects"
-              aria-label="Filter projects by path"
-              onChange={(e) =>
-                navigate({
-                  search: (prev) => ({ ...prev, q: e.target.value || undefined }),
+              label="Filter projects by path"
+              onChange={(next) =>
+                void navigate({
+                  search: (prev) => ({ ...prev, q: next || undefined }),
                   replace: true,
                   resetScroll: false,
                 })
               }
-              className={`${TOOLBAR_CONTROL} w-48`}
             />
-          </div>
-        </div>
-      </header>
+          </ToolbarActions>
+      </PageToolbar>
 
       {/*
        * Scrolls on both axes. Horizontally it had to be declared: with only
@@ -152,7 +140,7 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
        * itself quietly gave the project path 0px. Now the region owns the
        * horizontal scroll and `COLS` owns the width it scrolls to.
        */}
-      <div className="min-h-0 flex-1 overflow-auto">
+      <main className="min-h-0 flex-1 overflow-auto">
         {/*
          * ARIA roles on the existing grid, not a `<table>`. The header row and
          * every data row share one `grid-template-columns`, and each row carries
@@ -181,7 +169,7 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
           <div
             role="row"
             aria-rowindex={1}
-            className={`${COLS} ${TABLE_HEADER} sticky top-0 z-10 border-b border-border-muted bg-surface text-label tracking-wide text-fg-muted uppercase backdrop-blur`}
+            className={`${COLS} ${TABLE_HEAD}`}
           >
             {/* The forge column is a two-letter mark with no room for a word, so
                 its header is a label rather than text. */}
@@ -215,10 +203,10 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
         </div>
 
         {visible.length === 0 && (
-          <p className="p-4 text-body text-fg-muted">Nothing matches that filter.</p>
+          <EmptyState>Nothing matches that filter.</EmptyState>
         )}
-      </div>
-    </main>
+      </main>
+    </PageShell>
   );
 }
 
@@ -243,7 +231,7 @@ function ProjectRow({ row, now, rowIndex }: { row: RepoRow; now: Date; rowIndex:
     <div
       role="row"
       aria-rowindex={rowIndex}
-      className={`${COLS} ${TABLE_ROW} relative border-l-2 font-mono text-num hover:bg-surface ${edge} ${
+      className={`${COLS} ${TABLE_ROW} ${TABLE_ROW_HOVER} relative border-l-2 font-mono text-num ${edge} ${
         // Dimmed, never hidden: it is still tracked, still counted, and has to
         // stay findable to switch back on.
         row.active ? "" : "border-l-attention/40 bg-attention/[0.03]"
@@ -267,20 +255,8 @@ function ProjectRow({ row, now, rowIndex }: { row: RepoRow; now: Date; rowIndex:
         {providerLabel(row.provider)}
       </span>
 
-      {/* The path is split so the informative end always renders: cutting from
-          the right gives `…/kesh/k…`, losing exactly the segment that tells
-          `kesh-back` from `kesh-front`. With no slash the prefix is empty and
-          the leaf is the whole path, which is what `lastIndexOf` returning -1
-          already yields. */}
       <span role="cell" className="pointer-events-none flex min-w-0 items-baseline gap-2">
-        <span className="flex min-w-0 shrink items-baseline">
-          <span className="min-w-0 shrink truncate text-meta text-fg-muted">
-            {row.repo.slice(0, row.repo.lastIndexOf("/") + 1)}
-          </span>
-          <span className="max-w-full shrink-0 truncate text-title text-fg">
-            {row.repo.slice(row.repo.lastIndexOf("/") + 1)}
-          </span>
-        </span>
+        <RepoPath path={row.repo} />
         {row.failed !== null && (
           <Badge tone="bad" title={row.failed}>
             census failed
@@ -293,8 +269,8 @@ function ProjectRow({ row, now, rowIndex }: { row: RepoRow; now: Date; rowIndex:
         )}
       </span>
 
-      <span role="cell" className="pointer-events-none text-right text-lead text-fg">
-        {row.counts.total}
+      <span role="cell" className="pointer-events-none text-right">
+        <Num value={row.counts.total} />
       </span>
       <span role="cell" className="pointer-events-none text-right">
         <Num value={row.counts.open} />

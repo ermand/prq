@@ -22,9 +22,22 @@ export const PAGE_TOOLBAR = "shrink-0 border-b border-border-muted bg-surface";
 export const TOOLBAR_CONTENT =
   "flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2";
 
+/** Right-side cluster: search, pills, primary action. */
+export const TOOLBAR_ACTIONS =
+  "ml-auto flex max-w-full flex-wrap items-center justify-end gap-2";
+
 /** Column headers and data rows share a fixed vertical rhythm. */
 export const TABLE_HEADER = "min-h-8";
 export const TABLE_ROW = "min-h-10";
+
+/**
+ * Sticky column strip shared by every data table. Pages invent columns; they
+ * do not invent a second header surface.
+ */
+export const TABLE_HEAD = `${TABLE_HEADER} sticky top-0 z-10 border-b border-border-muted bg-surface text-label tracking-wide text-fg-muted uppercase backdrop-blur`;
+
+/** A row that is a link or otherwise clickable. */
+export const TABLE_ROW_HOVER = "hover:bg-surface";
 
 /** Dense rows inside a detail section; distinct from the primary 40px lists. */
 export const SUBTABLE_ROW = "min-h-8";
