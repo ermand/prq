@@ -332,6 +332,8 @@ function Board() {
             prs={board.prs}
             changes={board.changes}
             changesByPr={changesByPr}
+            selectedId={selectedId ?? null}
+            now={now}
           />
           {visible.length === 0 ? (
             <Empty synced={board.lastSync !== null} filtered={filter !== ""} />

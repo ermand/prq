@@ -7,7 +7,8 @@
  */
 
 import { Link } from "@tanstack/react-router";
-import { label, type Change } from "../../../src/changes";
+import type { Change } from "../../../src/changes";
+import { describe as describeChange, interesting } from "./change";
 import { BUCKETS, bucketOf, type PullRequest } from "../../../src/domain";
 import { relativeAge } from "../../../src/render";
 import { Badge, Button, providerLabel } from "./ui";
@@ -20,16 +21,6 @@ const STANDING: Record<PullRequest["standing"], string> = {
   "i-commented": "I commented",
   "not-involved": "not involved",
 };
-
-/**
- * Abbreviates a git object id, and only an object id. A `pushed-while-blocked`
- * change carries two full 40-character head oids, which wrapped over three
- * lines and buried the change it was describing. Anything that is not plainly
- * an oid — a verdict, a bucket number, a branch name — is left alone.
- */
-function short(value: string): string {
-  return /^[0-9a-f]{20,}$/.test(value) ? value.slice(0, 12) : value;
-}
 
 export function Detail({
   pr,
@@ -177,23 +168,20 @@ export function Detail({
         {changes.length === 0 ? (
           <p className="mt-1.5 text-body text-fg-muted">Unchanged.</p>
         ) : (
-          <ul className="mt-2 space-y-1.5">
-            {changes.map((change) => (
-              <li key={change.kind} className="flex items-baseline gap-2">
-                <Badge tone="urgent">{label(change.kind)}</Badge>
-                <span className="min-w-0 text-meta text-fg-muted">
-                  {change.from !== null && change.to !== null ? (
-                    <>
-                      <span className="text-fg-muted">{short(change.from)}</span>
-                      {" → "}
-                      <span className="text-fg">{short(change.to)}</span>
-                    </>
-                  ) : (
-                    short(change.to ?? change.from ?? "")
-                  )}
-                </span>
-              </li>
-            ))}
+          /* The sentence alone, not the marker as well. `new` beside "joined the
+             board" is one fact printed twice; the marker exists for the dense
+             board row, and this panel is the roomy surface. */
+          <ul className="mt-2 flex flex-wrap gap-1.5">
+            {interesting(changes).map((change) => {
+              const said = describeChange(change);
+              return (
+                <li key={change.kind}>
+                  <Badge tone={said.tone} aria-label={said.spoken}>
+                    {said.sentence}
+                  </Badge>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

@@ -25,14 +25,22 @@ export function Badge({
   tone = "mute",
   children,
   title,
+  "aria-label": ariaLabel,
 }: {
   tone?: Tone;
   children: ReactNode;
   title?: string;
+  /**
+   * Spoken form, where the visible text is an abbreviation or carries an arrow.
+   * `ci running → green` reads as "ci running right arrow green" or, worse,
+   * silently, so the chip says "ci running to green" instead.
+   */
+  "aria-label"?: string;
 }) {
   return (
     <span
       title={title}
+      aria-label={ariaLabel}
       className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-sans text-chip leading-none ring-1 ring-inset ${TONE[tone]}`}
     >
       {children}

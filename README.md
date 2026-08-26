@@ -464,8 +464,14 @@ A PR sits in exactly one, resolved first-match-wins:
 ## What it reports as a change
 
 `joined`, `left`, `pushed-while-blocked`, `retargeted`, `review-requested`,
-`verdict`, `checks`, `merge`, `ready`, `bucket`. A row shows only its most
-significant change; all of them are stored.
+`verdict`, `checks`, `merge`, `ready`, `bucket`. All of them are stored, and every
+one of them is worded rather than coded: a row says `joined the board` and
+`review requested`, not `joined` and `review-requested`.
+
+A `bucket` change is dropped wherever another change on the same row already
+explains the move — `changes requested` and `moved to Awaiting me` are one fact
+told twice — and kept when nothing else does, because a PR can change bucket
+because somebody else answered.
 
 Two are only possible because state is kept:
 
@@ -554,7 +560,7 @@ OpenTUI's native core, not the application.
 | `src/render.ts` | rows, buckets and the status line, all pure |
 | `src/tui.ts` | the OpenTUI dashboard |
 | `src/cli.ts` | entry point, argument parsing, `prq web`, `census`, `drain`, `queue` |
-| `web/` | the React dashboard: board, projects, people |
+| `web/` | the React dashboard: board, projects, people — `components/change.tsx` owns the words a change is said in |
 | `CONTEXT.md` | domain glossary — read this before changing the model |
 | `.wayfinder/` | the design map: decisions made, and what is still open |
 

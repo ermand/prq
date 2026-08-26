@@ -18,9 +18,10 @@ import {
   type PullRequest,
 } from "../../../src/domain";
 import { relativeAge } from "../../../src/render";
-import { ChangeBadges, PulseSummary } from "./pulse-summary";
+import { ChangeSentences } from "./change";
+import { PulseSummary } from "./pulse-summary";
 import { PAGE_FRAME } from "./system";
-import { Button, RepoPath } from "./ui";
+import { Badge, Button, checksBadge, mergeBadge, RepoPath, verdictBadge } from "./ui";
 
 const WHY: Record<BucketId, string> = {
   1: "They asked you to look. This is the queue.",
@@ -89,8 +90,24 @@ export function VariantB({
             <span>{relativeAge(hero.updatedAt, now)}</span>
           </div>
           <p className="mt-3 max-w-xl text-body text-fg-muted">{WHY[bucketOf(hero)]}</p>
-          <div className="mt-3">
-            <ChangeBadges pr={hero} changes={changesByPr.get(hero.id) ?? []} />
+          {/* State, then what changed. The prototype's hero is the one place
+              that wants both at once: it is the only row on the screen. */}
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {hero.draft && <Badge>draft</Badge>}
+            {verdictBadge(hero.verdict) && (
+              <Badge tone={verdictBadge(hero.verdict)!.tone}>
+                {verdictBadge(hero.verdict)!.text}
+              </Badge>
+            )}
+            {checksBadge(hero.checks) && (
+              <Badge tone={checksBadge(hero.checks)!.tone}>
+                {checksBadge(hero.checks)!.text}
+              </Badge>
+            )}
+            {mergeBadge(hero.merge) && (
+              <Badge tone={mergeBadge(hero.merge)!.tone}>{mergeBadge(hero.merge)!.text}</Badge>
+            )}
+            <ChangeSentences changes={changesByPr.get(hero.id) ?? []} />
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <Forge pr={hero} />
@@ -159,7 +176,13 @@ export function VariantC({
         state moved={moved.length} quiet={quiet.length} departed={departed.length} showQuiet=
         {String(showQuiet)}
       </p>
-      <PulseSummary prs={prs} changes={changes} changesByPr={changesByPr} />
+      <PulseSummary
+        prs={prs}
+        changes={changes}
+        changesByPr={changesByPr}
+        selectedId={null}
+        now={now}
+      />
       {quiet.length > 0 && (
         <section>
           <div className={`${PAGE_FRAME} flex items-center py-2`}>
