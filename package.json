@@ -11,6 +11,8 @@
     "start": "bun src/cli.ts",
     "sync": "bun src/cli.ts sync",
     "census": "bun src/cli.ts census",
+    "drain": "bun src/cli.ts drain",
+    "queue": "bun src/cli.ts queue",
     "scan": "bun src/scan-cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web",

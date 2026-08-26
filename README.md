@@ -85,15 +85,24 @@ After `bun unlink` your shell may still run the old path from its command hash, 
 prq              # open the dashboard in the terminal
 prq web          # open the same board in a browser
 prq sync         # sync now, then report what changed
+prq census       # read what moved since the last census
 ```
 
-Without installing, the same two from inside the checkout:
+Without installing, the same from inside the checkout:
 
 ```bash
 bun start        # open the dashboard
 bun run web      # open the browser dashboard
 bun run sync     # sync now, from the shell
+bun run census   # census now
 ```
+
+**Nothing has to be started first.** There is no daemon, no worker and no service:
+every command opens the database, does its work and exits. `prq web` runs a local
+dev server for as long as you leave it open, and that is the only long-lived
+process there is. If you want history to stay fresh on its own, that is a
+`crontab` line and nothing else — see
+[Pacing, and the queue behind it](#pacing-and-the-queue-behind-it).
 
 **Launch never touches the network.** It reads the last synced state and paints
 instantly. Syncing is always something you ask for — press `S` in the dashboard,
@@ -101,7 +110,7 @@ or run `prq sync`. That is the whole point: you own the baseline, so a
 refresh you did not ask for cannot destroy the diff of what changed.
 
 On a first run the store is empty, so the dashboard has nothing to show until you
-sync once.
+sync once, and the project and people pages have nothing until you census once.
 
 ### Keys
 
@@ -205,11 +214,23 @@ prq census          # what moved since the last census
 prq census --full   # re-read every project whole
 ```
 
-Measured here on a 336-pull-request project: the first run took **19.7s** over 4
-requests; the second took **0.68s** in one request at one rate-limit point, and
-the 26-day catch-up in between took 9.5s for 170 pull requests and 564 review
-acts. Across the 20 configured projects the full walk is 2181 pull requests,
-~2m21s and about 55 points of 5000.
+Measured here across 34 tracked projects, 2486 pull requests and 3671 review
+acts:
+
+| | Requests | Points | Time on the forge | Wall | Pull requests read |
+| --- | --- | --- | --- | --- | --- |
+| Cold, nothing trusted yet | 44 | 42 | 124.8s | 3m39s | 2486 |
+| Straight after | 34 | 32 | **19.9s** | **25.1s** | **4** |
+
+On one 336-pull-request project alone: the first read took 19.7s over 4 requests,
+the next took **0.68s in one request at one rate-limit point**, and a 26-day
+catch-up in between took 9.5s for 170 pull requests and 564 review acts.
+
+Note what barely moved: **42 points to 32**. Points were never the constraint — the
+saving is in time spent on the forge, which is what the limit that actually bites
+is measured in. Note also that the cold run is *slower* in wall time than it used
+to be, which is deliberate; see
+[Pacing, and the queue behind it](#pacing-and-the-queue-behind-it).
 
 How it stays honest is worth knowing, because it decides when you need `--full`:
 
@@ -260,17 +281,22 @@ incremental, so the next run picks up from the same place.
 prq holds itself to **half** of a provider's documented allowance. GitHub's
 binding limit is not the 5,000 points an hour — it is a secondary rule of 90
 seconds of CPU per 60 seconds of real time, 60 of them for GraphQL, and GitHub
-states there is no way to check it. Measured here, a pre-0028 census ran at about
-99% of that allowance continuously, which is how the driver got throttled while
-the points budget read 5000/5000.
+states plainly that there is no way to check it. Measured here, the old
+walk-everything census spent ~140s of forge time in 141s of wall: about **99% of
+that allowance, continuously**, which is how this tool got throttled while its
+points budget read 5000/5000.
 
-So every request — queued, interactive, anything a future feature adds — passes a
-pacer that will not spend more than 30 seconds of a provider's response time in
-any rolling minute. It computes that from the request log, so there is no counter
-to drift. A short burst never waits, because the window has to fill first; the
-tenth page of a cold census does. Measured: a `--full` census run immediately
-after another one paused for 11.2 seconds before its tenth request, then carried
-on.
+So every request — queued, interactive, anything added later — passes a pacer that
+will not spend more than 30 seconds of a provider's response time in any rolling
+minute. It computes that from the request log, so there is no counter to drift. A
+short burst never waits, because the window has to fill first; the tenth page of a
+cold census does.
+
+Measured on a cold read of three large projects: 43.8s of forge time, 28.7s of
+waiting, a **60% duty cycle** — and one 26.4-second pause inserted at exactly the
+point where the rolling minute crossed 30 seconds. That is why the cold census in
+the table above takes 3m39s to spend 124.8s: the wall time is the price of not
+being throttled, and it is paid once per project rather than on every run.
 
 Work is queued so it survives being interrupted:
 
@@ -280,19 +306,27 @@ prq drain    # work through the queue and exit — what a schedule runs
 prq queue    # what is outstanding, and how much of the minute has been spent
 ```
 
-One job is one project's read. Jobs are claimed in a single transaction, so two
-drainers can run at once and cannot take the same job — there is no lock file and
-no leader. A job left claimed by a killed process becomes claimable again after
-fifteen minutes; that timeout is the only cleanup there is. An empty queue costs
-one query: nothing polls, nothing wakes on a timer.
+One job is one project's read, so the resume point is a project's watermark and no
+cursor is ever stored. Jobs are claimed in a single transaction, so two drainers
+can run at once and cannot take the same job — there is no lock file and no leader.
+A job left claimed by a killed process becomes claimable again after fifteen
+minutes; that timeout is the only cleanup there is. An empty queue costs one
+query: nothing polls, nothing wakes on a timer.
 
-To keep history fresh without thinking about it, run the census on a schedule —
-`prq census` rather than `prq drain`, so a project whose job was dropped is queued
-again:
+Measured: a cold read of all 34 projects killed after 50 seconds and 20 requests
+resumed on **23 further requests instead of 44**, and finished on exactly the same
+row counts — nothing re-fetched, nothing doubled. `prq queue` shows what is
+outstanding, including a job still held by the process that died and the pid that
+held it.
+
+To keep history fresh without thinking about it, run the census on a schedule.
+`prq census` rather than `prq drain`, so a project whose job was dropped gets
+queued again — and an absolute path, because cron's `PATH` will not find a
+`bun link` shim:
 
 ```
 # crontab: every hour, on the hour
-0 * * * * /path/to/prq census >> ~/.local/state/prq/census.log 2>&1
+0 * * * * /Users/you/.bun/bin/prq census >> ~/.local/state/prq/census.log 2>&1
 ```
 
 There is no daemon to install and nothing to supervise, which is deliberate: a
@@ -449,6 +483,7 @@ prq census                                 # read what moved since the last cens
 prq census --full                          # re-read every project whole
 prq drain                                  # work through the queue and exit
 prq queue                                  # what is outstanding, and the last minute's pace
+bun run census / drain / queue             # the same three from inside the checkout
 prq projects list                          # what is tracked
 prq projects add github owner/repo         # takes effect immediately
 prq projects rm gitlab group/sub/project   # untracks; stored history survives
@@ -492,8 +527,7 @@ OpenTUI's native core, not the application.
 | `src/store.ts` | SQLite state and census, baselines, migration, atomic commit |
 | `src/render.ts` | rows, buckets and the status line, all pure |
 | `src/tui.ts` | the OpenTUI dashboard |
-| `src/engine.ts` | read the store, sync and diff, or census — no renderer imported |
-| `src/cli.ts` | entry point, argument parsing, `prq web`, `prq census` |
+| `src/cli.ts` | entry point, argument parsing, `prq web`, `census`, `drain`, `queue` |
 | `web/` | the React dashboard: board, projects, people |
 | `CONTEXT.md` | domain glossary — read this before changing the model |
 | `.wayfinder/` | the design map: decisions made, and what is still open |
