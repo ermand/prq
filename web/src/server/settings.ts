@@ -31,7 +31,19 @@ export interface ProjectRow {
   active: boolean;
   /** Census rows on hand, so the UI can say what removing would hide. */
   stored: number;
+  /** The last **successful** read. A failed attempt no longer moves it. */
   censusAt: string | null;
+  /**
+   * What the queue holds for this project. Three states rather than a spinner,
+   * because they mean different things (wayfinder ticket 0032): nothing
+   * outstanding, work waiting to be picked up, work a drainer is holding now, or
+   * work deferred behind a stated interval.
+   */
+  queued: "none" | "waiting" | "held" | "deferred";
+  /** When deferred work becomes due again. */
+  dueAt: string | null;
+  /** Set when the last attempt failed, whether or not stored rows survived. */
+  failed: string | null;
 }
 
 export interface SettingsPayload {
@@ -84,6 +96,7 @@ export const getSettings = createServerFn({ method: "GET" }).handler(() =>
   withStore((store, { notices }): SettingsPayload => {
     const tracked = store.projects();
     const runs = store.censusRuns();
+    const jobs = store.jobs();
     const counts = new Map<string, number>();
     for (const pr of store.censusPrs()) {
       const key = `${pr.provider}:${pr.repo}`;
@@ -99,6 +112,7 @@ export const getSettings = createServerFn({ method: "GET" }).handler(() =>
       projects: tracked.map((p) => {
         const key = `${p.provider}:${p.path}`;
         const run = runs.find((r) => `${r.provider}:${r.repo}` === key);
+        const job = jobs.find((j) => `${j.provider}:${j.repo}` === key);
         return {
           provider: p.provider,
           path: p.path,
@@ -106,6 +120,16 @@ export const getSettings = createServerFn({ method: "GET" }).handler(() =>
           active: p.active,
           stored: counts.get(key) ?? 0,
           censusAt: run?.at.toISOString() ?? null,
+          queued:
+            job === undefined
+              ? "none"
+              : job.claimedAt !== null && job.claimedAt !== undefined
+                ? "held"
+                : job.notBefore !== null && job.notBefore !== undefined
+                  ? "deferred"
+                  : "waiting",
+          dueAt: job?.notBefore ?? null,
+          failed: run?.failed ?? null,
         };
       }),
       orphanRows,

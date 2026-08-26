@@ -43,7 +43,7 @@ import {
 import type { ForgeRequest } from "./traffic";
 
 /** Bumped whenever the schema or the shape of a stored PR changes. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /**
  * The oldest schema version whose stored `pr` payloads this build can still
@@ -269,6 +269,39 @@ CREATE TABLE IF NOT EXISTS forge_request (
   headers      TEXT,
   body         TEXT
 );
+
+-- v9. Work outstanding, and nothing else.
+--
+-- The row exists while the work does: it is deleted the moment the job finishes,
+-- successfully or terminally, because the *outcome* already has homes —
+-- census_run for what a project's history looks like, forge_request for what
+-- every attempt said. Keeping a third copy here would be a third thing to keep
+-- consistent (wayfinder ticket 0029).
+--
+-- claimed_at is the whole of the mutual exclusion: claiming is one BEGIN
+-- IMMEDIATE transaction, so two drainers cannot take the same row, and a claim
+-- left behind by a killed process becomes claimable again once it is older than
+-- CLAIM_TIMEOUT_MS. There is no lock file and no leader.
+--
+-- The unique key is what stops the same work being queued twice: enqueueing an
+-- already-queued job is a no-op, so two censuses in a row do not double the
+-- work.
+CREATE TABLE IF NOT EXISTS job (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind        TEXT    NOT NULL,
+  provider    TEXT    NOT NULL,
+  repo        TEXT    NOT NULL,
+  -- Read the project whole rather than from its watermark.
+  whole       INTEGER NOT NULL DEFAULT 0,
+  enqueued_at TEXT    NOT NULL,
+  -- Set when a job was released with a backoff: not claimable before this.
+  not_before  TEXT,
+  claimed_at  TEXT,
+  -- Which process holds it, for diagnosis rather than for correctness.
+  claimed_by  TEXT,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (kind, provider, repo)
+);
 `;
 
 /**
@@ -284,6 +317,9 @@ CREATE INDEX IF NOT EXISTS census_pr_by_state ON census_pr(provider, repo, state
 CREATE INDEX IF NOT EXISTS census_review_by_pr ON census_review(provider, repo, number);
 CREATE INDEX IF NOT EXISTS census_review_by_reviewer ON census_review(provider, reviewer);
 CREATE INDEX IF NOT EXISTS person_alias_by_person ON person_alias(person_id);
+-- v9. The pacer reads the last minute of one provider's requests before every
+-- request, so this one is on a hot path rather than a reporting path.
+CREATE INDEX IF NOT EXISTS forge_request_by_provider ON forge_request(provider, id);
 `;
 
 export interface SyncRecord {
@@ -385,6 +421,33 @@ export interface RecordedRequest {
 }
 
 /**
+ * One outstanding job, on the way out of `job`.
+ *
+ * `whole` mirrors `performCensus`'s `full`: read the project from scratch rather
+ * than from its watermark.
+ */
+export interface QueuedJob {
+  id: number;
+  kind: string;
+  provider: Provider;
+  repo: string;
+  whole: boolean;
+  attempts: number;
+  claimedAt?: string | null;
+  claimedBy?: string | null;
+  notBefore?: string | null;
+}
+
+/**
+ * How long a claim is honoured before the job is considered abandoned.
+ *
+ * Long enough that a slow cold walk — 34 pages, paced — keeps its job, short
+ * enough that a drainer killed at 04:00 does not park the work until somebody
+ * notices. There is nothing to clean up: the timeout *is* the cleanup.
+ */
+export const CLAIM_TIMEOUT_MS = 15 * 60_000;
+
+/**
  * One forge identity, derived from the census tables.
  *
  * Per-provider, not per-person: this counts accounts, and which accounts belong
@@ -473,6 +536,19 @@ interface CensusRunRow {
   truncated: number;
   watermark: string | null;
   attempted_at: string | null;
+}
+
+interface JobRow {
+  id: number;
+  kind: string;
+  provider: string;
+  repo: string;
+  whole: number;
+  enqueued_at: string;
+  not_before: string | null;
+  claimed_at: string | null;
+  claimed_by: string | null;
+  attempts: number;
 }
 
 interface ForgeRequestRow {
@@ -1442,6 +1518,148 @@ export class Store {
         detail: stamp(row.detail),
         headers: storedHeaders(row.headers),
         body: stamp(row.body),
+      }));
+  }
+
+  /**
+   * What this provider's requests cost in the last `windowMs`, for the pacer.
+   *
+   * Timestamps out as epoch ms rather than text, because the only thing that
+   * reads them does arithmetic. Bounded by the window and by the index on
+   * `(provider, id)`: this runs before every single request.
+   */
+  recentSpend(provider: Provider, windowMs: number): Array<{ at: number; ms: number }> {
+    const since = new Date(Date.now() - windowMs).toISOString();
+    return this.db
+      .query<
+        { at: string; ms: number },
+        [string, string]
+      >("SELECT at, ms FROM forge_request WHERE provider = ? AND at >= ? ORDER BY id")
+      .all(provider, since)
+      .flatMap((row) => {
+        const at = Date.parse(row.at);
+        // A row whose timestamp cannot be read cannot be placed in the window,
+        // and a request that cannot be placed must not be charged for.
+        return Number.isNaN(at) ? [] : [{ at, ms: toCount(row.ms) }];
+      });
+  }
+
+  /**
+   * Adds one job unless the same work is already outstanding.
+   *
+   * Returns whether a row was written, which is how `prq census` can say what it
+   * queued versus what was already waiting. `whole` is raised on an existing row
+   * but never lowered: asking for a full read of something already queued for an
+   * incremental one should widen the work, not narrow it.
+   */
+  enqueue(job: { kind: string; provider: Provider; repo: string; whole?: boolean }, at: Date): boolean {
+    const whole = job.whole === true ? 1 : 0;
+    const before = this.db
+      .query<{ n: number }, []>("SELECT count(*) AS n FROM job")
+      .get()!.n;
+    this.db
+      .query(
+        `INSERT INTO job (kind, provider, repo, whole, enqueued_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(kind, provider, repo) DO UPDATE SET whole = max(job.whole, excluded.whole)`,
+      )
+      .run(job.kind, job.provider, job.repo, whole, at.toISOString());
+    return (
+      this.db.query<{ n: number }, []>("SELECT count(*) AS n FROM job").get()!.n > before
+    );
+  }
+
+  /**
+   * Takes the next job that is due, or null when there is none.
+   *
+   * `BEGIN IMMEDIATE`, by hand, and that is not stylistic: `db.transaction()`
+   * emits a DEFERRED `BEGIN`, and a read-then-write inside one fails with
+   * `SQLITE_BUSY_SNAPSHOT` — errno 517, which **no `busy_timeout` ever
+   * retries** (measured, ticket 0026). Claiming is exactly a read-then-write, so
+   * this is the one place in the file that needs the stronger `BEGIN`.
+   *
+   * The transaction is also the whole of the mutual exclusion between drainers:
+   * two processes racing for the same row cannot both win, so there is no lock
+   * file, no leader election and nothing to clean up. A claim older than
+   * `CLAIM_TIMEOUT_MS` is treated as abandoned, which is what a killed drainer
+   * leaves behind.
+   */
+  claimJob(by: string, now: Date): QueuedJob | null {
+    const iso = now.toISOString();
+    const stale = new Date(now.getTime() - CLAIM_TIMEOUT_MS).toISOString();
+    this.db.run("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .query<JobRow, [string, string]>(
+          `SELECT * FROM job
+            WHERE (not_before IS NULL OR not_before <= ?)
+              AND (claimed_at IS NULL OR claimed_at <= ?)
+            ORDER BY id LIMIT 1`,
+        )
+        .get(iso, stale);
+      if (row === null) {
+        this.db.run("COMMIT");
+        return null;
+      }
+      this.db
+        .query("UPDATE job SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1 WHERE id = ?")
+        .run(iso, by, row.id);
+      this.db.run("COMMIT");
+      return {
+        id: row.id,
+        kind: text(row.kind),
+        provider: isProvider(row.provider) ? row.provider : "github",
+        repo: text(row.repo),
+        whole: row.whole === 1,
+        attempts: toCount(row.attempts) + 1,
+      };
+    } catch (error) {
+      this.db.run("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Removes a finished job. The outcome lives in `census_run`, not here. */
+  finishJob(id: number): void {
+    this.db.query("DELETE FROM job WHERE id = ?").run(id);
+  }
+
+  /**
+   * Hands a job back for later, or drops it when it has had enough tries.
+   *
+   * Returns whether it survived. `notBefore` is what a throttle's stated interval
+   * becomes: the queue's own backoff, distinct from the retries the transport
+   * performs inside one request.
+   */
+  releaseJob(id: number, notBefore: Date | null, maxAttempts: number): boolean {
+    const row = this.db
+      .query<{ attempts: number }, [number]>("SELECT attempts FROM job WHERE id = ?")
+      .get(id);
+    if (row === null) return false;
+    if (toCount(row.attempts) >= maxAttempts) {
+      this.finishJob(id);
+      return false;
+    }
+    this.db
+      .query("UPDATE job SET claimed_at = NULL, claimed_by = NULL, not_before = ? WHERE id = ?")
+      .run(notBefore === null ? null : notBefore.toISOString(), id);
+    return true;
+  }
+
+  /** Everything outstanding, oldest first. For `prq queue` and for tests. */
+  jobs(): QueuedJob[] {
+    return this.db
+      .query<JobRow, []>("SELECT * FROM job ORDER BY id")
+      .all()
+      .map((row) => ({
+        id: row.id,
+        kind: text(row.kind),
+        provider: isProvider(row.provider) ? row.provider : "github",
+        repo: text(row.repo),
+        whole: row.whole === 1,
+        attempts: toCount(row.attempts),
+        claimedAt: stamp(row.claimed_at),
+        claimedBy: stamp(row.claimed_by),
+        notBefore: stamp(row.not_before),
       }));
   }
 

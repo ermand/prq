@@ -255,6 +255,53 @@ the attempt number, and any `retry-after` — because a silent pause is
 indistinguishable from a hang. Stopping early is cheap: the census is
 incremental, so the next run picks up from the same place.
 
+### Pacing, and the queue behind it
+
+prq holds itself to **half** of a provider's documented allowance. GitHub's
+binding limit is not the 5,000 points an hour — it is a secondary rule of 90
+seconds of CPU per 60 seconds of real time, 60 of them for GraphQL, and GitHub
+states there is no way to check it. Measured here, a pre-0028 census ran at about
+99% of that allowance continuously, which is how the driver got throttled while
+the points budget read 5000/5000.
+
+So every request — queued, interactive, anything a future feature adds — passes a
+pacer that will not spend more than 30 seconds of a provider's response time in
+any rolling minute. It computes that from the request log, so there is no counter
+to drift. A short burst never waits, because the window has to fill first; the
+tenth page of a cold census does. Measured: a `--full` census run immediately
+after another one paused for 11.2 seconds before its tenth request, then carried
+on.
+
+Work is queued so it survives being interrupted:
+
+```bash
+prq census   # queue every tracked project, then work through the queue
+prq drain    # work through the queue and exit — what a schedule runs
+prq queue    # what is outstanding, and how much of the minute has been spent
+```
+
+One job is one project's read. Jobs are claimed in a single transaction, so two
+drainers can run at once and cannot take the same job — there is no lock file and
+no leader. A job left claimed by a killed process becomes claimable again after
+fifteen minutes; that timeout is the only cleanup there is. An empty queue costs
+one query: nothing polls, nothing wakes on a timer.
+
+To keep history fresh without thinking about it, run the census on a schedule —
+`prq census` rather than `prq drain`, so a project whose job was dropped is queued
+again:
+
+```
+# crontab: every hour, on the hour
+0 * * * * /path/to/prq census >> ~/.local/state/prq/census.log 2>&1
+```
+
+There is no daemon to install and nothing to supervise, which is deliberate: a
+long-lived process would need a lifecycle, a single-instance lock and a story for
+laptop sleep, and it would buy nothing over a command that claims what it can and
+exits. **The board is never synced in the background** — the diff you see is
+against the last time *you* asked, and a background sync would move that baseline
+underneath you.
+
 ### Projects
 
 `/repos` lists every censused project with its totals, and one project opens a
@@ -400,6 +447,8 @@ affordable because the list is explicit and small.
 ```bash
 prq census                                 # read what moved since the last census
 prq census --full                          # re-read every project whole
+prq drain                                  # work through the queue and exit
+prq queue                                  # what is outstanding, and the last minute's pace
 prq projects list                          # what is tracked
 prq projects add github owner/repo         # takes effect immediately
 prq projects rm gitlab group/sub/project   # untracks; stored history survives
@@ -438,6 +487,8 @@ OpenTUI's native core, not the application.
 | `src/gitlab.ts` | GitLab — one query, then a local involvement filter |
 | `src/traffic.ts` | what every forge request said: the seam the request log hangs on |
 | `src/throttle.ts` | what a failure *is*, and whether to wait, ask for less, or stop |
+| `src/pace.ts` | the choke point: half a provider's minute, computed from the log |
+| `src/queue.ts` | work outstanding, and the loop that claims and works through it |
 | `src/store.ts` | SQLite state and census, baselines, migration, atomic commit |
 | `src/render.ts` | rows, buckets and the status line, all pure |
 | `src/tui.ts` | the OpenTUI dashboard |

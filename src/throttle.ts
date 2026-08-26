@@ -79,6 +79,13 @@ export interface Observed {
    * all is a rejection. `data: null` is not partial data.
    */
   hasData?: boolean;
+  /**
+   * The body did not parse at all. Set apart from every other shape because it
+   * usually means prq was not talking to the forge: a captive portal, a corporate
+   * middlebox, a proxy error page. Those clear up on their own, so it is the one
+   * unparseable case worth trying again.
+   */
+  unparseable?: boolean;
 }
 
 /**
@@ -104,21 +111,30 @@ const RATE_LIMITED = /RATE_LIMIT/i;
  * complexity rejection and a GitLab server-side timeout are both HTTP 200.
  */
 export function classify(observed: Observed): FailureClass {
-  const { status, signals, errors, hasData } = observed;
+  const { provider, status, signals, errors, hasData } = observed;
   if (status === null) return "transient";
 
   // HTTP 200 carrying `errors[]`. Both providers use this channel, and it is the
   // only place a *successful* status can still be a failure.
   if (status === 200) {
+    // Not the forge's answer at all — a laptop on an airport network. Worth
+    // another go, unlike anything else that arrives as a 200.
+    if (observed.unparseable === true) return "transient";
     const first = errors?.[0];
     const type = first?.type ?? first?.code ?? "";
     const message = first?.message ?? "";
     if (RATE_LIMITED.test(type)) return "throttled";
     if (TOO_FAT_TYPE.test(type) || TOO_FAT_MESSAGE.test(message)) return "too-fat";
-    // GitLab returns partial `data` alongside `errors[]` when a query times out
-    // server-side — same cause as a rejection, opposite shape. A 200 with no
-    // data and no recognisable reason is a question prq should stop asking.
-    return hasData === true ? "too-fat" : "broken";
+    // Partial data beside errors means "timed out, here is what I had" — **on
+    // GitLab**, where it was measured at ~30s against a rejection's 34ms. It
+    // means nothing of the sort on GitHub, which answers a missing repository
+    // with `data: { repository: null }` and a `NOT_FOUND` error: measured live
+    // 2026-08-26, where reading it as "too heavy" made the walk halve its page
+    // three times over a repository that simply does not exist.
+    if (provider === "gitlab" && hasData === true) return "too-fat";
+    // A question prq should stop asking: a renamed field, a repository that is
+    // gone. Retrying cannot help and every attempt is billed.
+    return "broken";
   }
 
   // Execution budget. GitHub's is an HTML 502 or 504 at ~10.7s; it is emphatically

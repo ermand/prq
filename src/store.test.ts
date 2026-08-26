@@ -503,9 +503,9 @@ describe("migration", () => {
     expect(store.db.query("PRAGMA user_version").get().user_version).toBe(SCHEMA_VERSION);
     // Pinned so a schema bump has to come back here and say what it did to a v4
     // file. v5 added the activity marks; v6 added forge_request; v7 added two
-    // nullable columns to census_run; v8 added two more to forge_request. Every
-    // row below survives all four untouched.
-    expect(SCHEMA_VERSION).toBe(8);
+    // nullable columns to census_run; v8 added two more to forge_request; v9
+    // added the job table and an index. Every row below survives all five.
+    expect(SCHEMA_VERSION).toBe(9);
 
     // Nothing stored changed shape, so the baseline is still diffable.
     const state = store.read("github");

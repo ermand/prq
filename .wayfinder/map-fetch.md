@@ -217,6 +217,32 @@ Notes.
   own query** — `CENSUS_QUERY` at `first: 100` against `golang/go` returned 200 in
   1.5s at cost 1 — so the execution wall is not close today; the mechanism is
   loaded for whoever enriches the census selection.
+- [What a work item is, and what the queue promises](./tickets/0029-queue-contract.md)
+  — **the map's own premise inverted, and everything got smaller for it.** The
+  thing that stops prq bombarding a forge is **not the queue**: it is
+  `src/pace.ts`, which sits inside the two HTTP paths and holds prq to **half** of
+  a provider's documented allowance — 30s of response time per rolling minute,
+  computed from the request log 0027 already keeps, so there is no counter to
+  drift and no new state. Queued work, an interactive sync and anything a future
+  feature adds all pass it. The queue then answers a much narrower question: what
+  happens to work nobody is watching. A **work item is one project's read**, so no
+  cursor is ever checkpointed — the watermark is the resume point — and
+  at-least-once is safe because 0028's write is idempotent. **The interactive sync
+  does not go through the queue**: four points with a human waiting, accounted and
+  paced, which is what the rule actually required, so there are no priority
+  classes and nothing can starve. Verified live: the pacer **waited 11.2s** before
+  the tenth request of a back-to-back full run.
+- [What the drainer is, and how it starts and stops](./tickets/0031-drainer-lifecycle.md)
+  — **there is no daemon, and that is the answer.** `prq drain` claims what it can
+  and exits; `prq census` enqueues and then does the same, so somebody who
+  installed nothing sees the behaviour they always had. Two of the reasons the
+  daemon was charted have since evaporated: 0028 removed the long-running work,
+  and 0029 put the guarantee in the transport. Mutual exclusion is the claim
+  transaction — `BEGIN IMMEDIATE`, per 0026 — so two drainers are harmless rather
+  than prevented, and a claim from a killed process expires after 15 minutes,
+  which is the only cleanup that exists. A `denied` credential at 04:00 costs one
+  request per project and drops the job. **The board is still never synced in the
+  background**, enforced by there being exactly one job kind.
 
 ## Not yet specified
 

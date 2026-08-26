@@ -43,6 +43,7 @@ import {
   splitRepo,
   type ScanFilter,
 } from "./query";
+import { pace } from "./pace";
 import type { ProviderClient, ProviderScan } from "./providers";
 import {
   attemptCost,
@@ -50,6 +51,7 @@ import {
   ForgeError,
   RETRY_POINT_BUDGET,
   retryDelay,
+  type Observed,
   sleep,
   thinning,
 } from "./throttle";
@@ -149,6 +151,10 @@ async function attemptPost<T>(
 
   let response: Response;
   try {
+    // The choke point, and it is here rather than in the queue: nothing — queued
+    // or interactive — can spend more than half of a provider's minute
+    // (`src/pace.ts`).
+    await pace("github", signal);
     response = await fetch(ENDPOINT, {
       method: "POST",
       headers: {
@@ -193,15 +199,13 @@ async function attemptPost<T>(
    */
   const refuse = (
     message: string,
-    errors?: Array<{ message?: string; type?: string }>,
-    hasData?: boolean,
+    hints: Omit<Observed, "provider" | "status" | "signals"> = {},
   ): never => {
     const failure = classify({
       provider: "github",
       status: response.status,
       signals,
-      errors,
-      hasData,
+      ...hints,
     });
     const detail = redact(message, token);
     recordTraffic({ ...observed, failure, detail, body: captureBody(body, token) });
@@ -223,7 +227,7 @@ async function attemptPost<T>(
   try {
     parsed = JSON.parse(body);
   } catch {
-    return refuse("GitHub returned a non-JSON body");
+    return refuse("GitHub returned a non-JSON body", { unparseable: true });
   }
 
   // HTTP 200 with a partial payload: surface it rather than rendering holes.
@@ -231,9 +235,12 @@ async function attemptPost<T>(
     const first = parsed.errors[0];
     return refuse(
       `GitHub reported ${parsed.errors.length} error(s): ${first?.type ?? first?.message ?? "unknown"}`,
-      parsed.errors,
-      // `data: null` is not partial data, so it is not the timeout shape.
-      parsed.data !== undefined && parsed.data !== null,
+      {
+        errors: parsed.errors,
+        // `data: null` is not partial data, so it is not the timeout shape — and
+        // on GitHub partial data with errors is not a timeout anyway.
+        hasData: parsed.data !== undefined && parsed.data !== null,
+      },
     );
   }
   if (!parsed.data) return refuse("GitHub returned no data");

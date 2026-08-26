@@ -108,6 +108,14 @@ export interface ForgeRequest {
 
 export interface TrafficSink {
   recordRequest(request: ForgeRequest): void;
+  /**
+   * What has been spent on this provider in the last `windowMs`, as epoch-ms
+   * timestamps and durations — the pacer's only input (`src/pace.ts`).
+   *
+   * Optional, and a sink that cannot answer simply is not paced: pacing is a
+   * property of a stored history, and a caller with no store has none.
+   */
+  recentSpend?(provider: Provider, windowMs: number): Array<{ at: number; ms: number }>;
 }
 
 let sink: TrafficSink | null = null;

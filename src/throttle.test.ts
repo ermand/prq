@@ -109,6 +109,23 @@ describe("classifying a live failure shape", () => {
     ).toBe("broken");
     expect(classify({ provider: "github", status: 404, signals: NO_SIGNALS })).toBe("broken");
   });
+
+  test("GitHub answering with a null field and an error is broken, not too fat", () => {
+    // Measured live 2026-08-26, and it cost three requests to learn: a repository
+    // that does not exist comes back as HTTP 200, `data: { repository: null }`
+    // and a `NOT_FOUND` error. Read as partial-data-means-timeout — which is
+    // GitLab's rule and only GitLab's — the walk halved its page three times over
+    // a project that was never there.
+    expect(
+      classify({
+        provider: "github",
+        status: 200,
+        signals: NO_SIGNALS,
+        errors: [{ type: "NOT_FOUND" }],
+        hasData: true,
+      }),
+    ).toBe("broken");
+  });
 });
 
 describe("what each class does", () => {

@@ -5,7 +5,7 @@ parent: map-fetch
 type: task
 status: open
 assignee: ~
-blocked_by: [0027, 0028, 0029, 0030, 0031, 0032]
+blocked_by: [0027, 0028, 0029, 0030, 0031]
 ---
 
 ## Question

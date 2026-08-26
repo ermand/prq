@@ -49,7 +49,8 @@ import {
   type ReviewAct,
 } from "./census";
 import type { ProviderClient, ProviderScan } from "./providers";
-import { classify, ForgeError, retryDelay, sleep } from "./throttle";
+import { pace } from "./pace";
+import { classify, ForgeError, retryDelay, sleep, type Observed } from "./throttle";
 import {
   captureBody,
   captureSignals,
@@ -395,6 +396,11 @@ async function attemptGraphql<T>(
 
   let response: Response;
   try {
+    // The same choke point the GitHub path uses. GitLab's ceiling is requests
+    // per minute rather than response time, and it is shared per IP with every
+    // other tool on the machine, so a duty cycle is the conservative reading
+    // either way.
+    await pace("gitlab", signal);
     response = await fetch(ENDPOINT, {
       method: "POST",
       headers: {
@@ -436,15 +442,13 @@ async function attemptGraphql<T>(
    */
   const refuse = (
     message: string,
-    errors?: Array<{ message?: string; code?: string }>,
-    hasData?: boolean,
+    hints: Omit<Observed, "provider" | "status" | "signals"> = {},
   ): never => {
     const failure = classify({
       provider: "gitlab",
       status: response.status,
       signals,
-      errors,
-      hasData,
+      ...hints,
     });
     const detail = redact(message, token);
     recordTraffic({ ...observed, failure, detail, body: captureBody(body, token) });
@@ -463,7 +467,7 @@ async function attemptGraphql<T>(
   try {
     parsed = JSON.parse(body);
   } catch {
-    return refuse("GitLab returned a non-JSON body");
+    return refuse("GitLab returned a non-JSON body", { unparseable: true });
   }
   if (parsed.errors?.length) {
     const first = parsed.errors[0];
@@ -471,13 +475,12 @@ async function attemptGraphql<T>(
     // sanitise the text when there is no code, because a server-supplied message
     // reaches the terminal.
     const detail = first?.extensions?.code ?? sanitize(first?.message ?? "unknown");
-    return refuse(
-      `GitLab reported ${parsed.errors.length} error(s): ${detail}`,
-      parsed.errors.map((e) => ({ message: e.message, code: e.extensions?.code })),
+    return refuse(`GitLab reported ${parsed.errors.length} error(s): ${detail}`, {
+      errors: parsed.errors.map((e) => ({ message: e.message, code: e.extensions?.code })),
       // The discriminator, measured: no `data` key at all is a complexity
       // rejection at ~34ms; partial data is a server-side timeout at ~30s.
-      parsed.data !== undefined && parsed.data !== null,
-    );
+      hasData: parsed.data !== undefined && parsed.data !== null,
+    });
   }
   if (!parsed.data) return refuse("GitLab returned no data");
   recordTraffic({ ...observed, failure: null, detail: null, body: null });

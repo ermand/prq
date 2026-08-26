@@ -108,6 +108,48 @@ function Age({ iso, now }: { iso: string | null; now: Date }) {
 }
 
 /**
+ * A project's census age, or what the queue is doing about it instead.
+ *
+ * Three states, not a spinner (wayfinder ticket 0032): a project nobody has
+ * queued reads as its age, one waiting behind a stated interval says when it is
+ * due, and one a drainer is holding now says so. A failed last attempt is called
+ * out even though the age survives it, because since schema v7 the age is the
+ * last *successful* read and would otherwise look untroubled.
+ */
+function CensusState({ row, now }: { row: ProjectRow; now: Date }) {
+  if (row.queued === "held") return <span className="text-fg-muted">reading…</span>;
+  if (row.queued === "deferred") {
+    // A clock time, not `relativeAge`: that measures how long ago something was,
+    // so a job due in ten minutes rendered as "0m ago". "until 14:20" is also
+    // what the driver needs in order to decide whether to wait or intervene.
+    const due =
+      row.dueAt === null
+        ? "later"
+        : // 24-hour, because "02:46 PM" wraps onto two lines in a 5rem column
+          // and every other value in this table is already unambiguous.
+          new Date(row.dueAt).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+          });
+    return (
+      <span suppressHydrationWarning className="text-attention" title={row.dueAt ?? undefined}>
+        due {due}
+      </span>
+    );
+  }
+  if (row.queued === "waiting") return <span className="text-fg-muted">queued</span>;
+  if (row.failed !== null) {
+    return (
+      <span className="text-attention" title={row.failed}>
+        failed
+      </span>
+    );
+  }
+  return <Age iso={row.censusAt} now={now} />;
+}
+
+/**
  * Server function rejections arrive as whatever crossed the wire. The message is
  * the payload — it names the required shape — so it is dug out rather than
  * replaced, and an unrecognised value is stringified instead of dropped.
@@ -548,7 +590,7 @@ function ProjectLine({
           <Num value={row.stored} />
         </span>
         <span role="cell" className="text-right font-mono">
-          <Age iso={row.censusAt} now={now} />
+          <CensusState row={row} now={now} />
         </span>
         <span role="cell" className="text-right font-mono">
           <Age iso={row.addedAt} now={now} />

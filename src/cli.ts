@@ -21,6 +21,8 @@ import {
   readAll,
   viewersOf,
 } from "./engine";
+import { DUTY_BUDGET_MS, WINDOW_MS } from "./pace";
+import { drain, enqueueCensus } from "./queue";
 import { resolveStorePath, Store, storePath } from "./store";
 import { observeTraffic, type TrafficSink } from "./traffic";
 import { openTracking } from "./tracking";
@@ -266,6 +268,10 @@ function loud(store: Store): TrafficSink {
           ` — ${request.detail ?? "no detail"}\n`,
       );
     },
+    // Forwarded, not dropped: this is the pacer's only input, and a wrapper that
+    // swallowed it would silently switch pacing off for exactly the two commands
+    // that do the most fetching.
+    recentSpend: (provider, windowMs) => store.recentSpend(provider, windowMs),
   };
 }
 
@@ -289,7 +295,9 @@ async function main(): Promise<void> {
         "  prq            open the dashboard on the last synced state\n" +
         "  prq web        open the same board in a browser\n" +
         "  prq sync       sync every configured provider, then report what changed\n" +
-        "  prq census     read what moved since the last census, for the dashboards\n" +
+        "  prq census     queue every project, then read what moved since last time\n" +
+        "  prq drain      work through the queue and exit — what a schedule runs\n" +
+        "  prq queue      what is outstanding, and how paced the last minute was\n" +
         "  prq init       write an example config\n" +
         "  --state <path> use this state database instead of the configured one\n" +
         "  --port <n>     port for `web` (default 4177)\n" +
@@ -363,16 +371,27 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (command === "census") {
-      // Progress is printed as each project lands, not collected and dumped at
-      // the end: a full run takes minutes, and silence for minutes is
-      // indistinguishable from a hang.
+    if (command === "census" || command === "drain") {
+      // `census` enqueues the tracked projects and then drains, so somebody who
+      // installed no schedule gets exactly the behaviour they had before the
+      // queue existed. `drain` skips the enqueue and works through whatever is
+      // outstanding, which is what a cron entry runs (wayfinder ticket 0031).
       //
       // The tracked list, not the config's: `prq projects add` writes to the
       // store, and a census reading the file would silently skip a project the
       // driver had just added and censused nothing for.
-      const runs = await performCensus(store, tracking.projects, {
-        full,
+      if (command === "census") {
+        const added = enqueueCensus(store, tracking.projects, new Date(), full);
+        const outstanding = store.jobs().length;
+        if (outstanding > added) {
+          process.stdout.write(`${outstanding - added} project(s) were already queued\n`);
+        }
+      }
+
+      // Progress is printed as each project lands, not collected and dumped at
+      // the end: a cold run takes minutes, and silence for minutes is
+      // indistinguishable from a hang.
+      const outcome = await drain(store, {
         onProgress: (p) => {
           const state =
             p.failed !== null
@@ -382,17 +401,50 @@ async function main(): Promise<void> {
                 : p.scope === "incremental"
                   ? `${p.prs} moved, ${p.reviews} review(s)`
                   : `${p.prs} pull requests, ${p.reviews} review(s)`;
-          process.stdout.write(`[${p.index}/${p.total}] ${p.provider}:${p.repo} — ${state}\n`);
+          process.stdout.write(`${p.provider}:${p.repo} — ${state}\n`);
         },
       });
-      const failed = runs.filter((r) => r.failed !== null);
-      const read = runs.reduce((n, r) => n + r.prs, 0);
-      const whole = runs.filter((r) => r.failed === null && r.scope === "full").length;
+      for (const deferred of outcome.deferred) {
+        process.stderr.write(
+          `DEFERRED — ${deferred.provider}:${deferred.repo}: ${deferred.failure}` +
+            `${deferred.notBefore === null ? "" : ` until ${deferred.notBefore}`}\n`,
+        );
+      }
+      const failed = outcome.done.filter((r) => r.failed !== null);
+      const read = outcome.done.reduce((n, r) => n + r.prs, 0);
       process.stdout.write(
-        `\n${read} pull request(s) read across ${runs.length - failed.length} project(s)` +
-          `${whole === runs.length - failed.length ? "" : `, ${whole} walked whole`}\n`,
+        `\n${read} pull request(s) read across ${outcome.done.length - failed.length} project(s)` +
+          `${outcome.remaining === 0 ? "" : `, ${outcome.remaining} still queued`}\n`,
       );
-      if (failed.length > 0) throw new SilentFailure();
+      if (failed.length > 0 || outcome.deferred.length > 0) throw new SilentFailure();
+      return;
+    }
+
+    if (command === "queue") {
+      const outstanding = store.jobs();
+      if (outstanding.length === 0) {
+        process.stdout.write("nothing queued\n");
+      }
+      for (const job of outstanding) {
+        const held = job.claimedAt === null ? "" : ` held by ${job.claimedBy} since ${job.claimedAt}`;
+        const held2 = job.notBefore === null ? "" : ` waiting until ${job.notBefore}`;
+        process.stdout.write(
+          `${job.kind} ${job.provider}:${job.repo}` +
+            `${job.whole ? " (whole)" : ""} attempts=${job.attempts}${held}${held2}\n`,
+        );
+      }
+      // The pacer's own view, because "why is this slow" and "how much of the
+      // minute have I spent" are the same question.
+      for (const provider of ["github", "gitlab"] as const) {
+        const spent = store
+          .recentSpend(provider, WINDOW_MS)
+          .reduce((total, row) => total + row.ms, 0);
+        if (spent === 0) continue;
+        process.stdout.write(
+          `${provider}: ${(spent / 1000).toFixed(1)}s of ${(DUTY_BUDGET_MS / 1000).toFixed(0)}s` +
+            ` spent in the last minute\n`,
+        );
+      }
       return;
     }
 
