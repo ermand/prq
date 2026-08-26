@@ -22,6 +22,7 @@ import {
   viewersOf,
 } from "./engine";
 import { resolveStorePath, Store, storePath } from "./store";
+import { observeTraffic } from "./traffic";
 import { openTracking } from "./tracking";
 import { runApp } from "./tui";
 
@@ -280,6 +281,11 @@ async function main(): Promise<void> {
 
   const config = await loadConfig();
   const store = await Store.open(resolveStorePath(override ?? config.statePath));
+  // From here on every forge request this process makes leaves a row behind,
+  // successes included. The census is the one that matters: it is minutes long,
+  // and a throttle inside it used to leave nothing but an overwritten
+  // `census_run` row (wayfinder ticket 0027).
+  observeTraffic(store);
 
   // Seeds a fresh database from the config once, then reads the store for good.
   const tracking = openTracking(store, config, new Date());
@@ -364,6 +370,8 @@ async function main(): Promise<void> {
       },
     });
   } finally {
+    // Before the close, so a late request cannot reach a closed handle.
+    observeTraffic(null);
     store.close();
   }
 }

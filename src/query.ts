@@ -35,6 +35,38 @@ query Scan($q: String!, $first: Int!, $after: String) {
   }
 }`;
 
+/**
+ * The points GitHub will charge for a query, computed before it is sent.
+ *
+ * GitHub's documented method — sum the requests each unique connection needs,
+ * assuming every one reaches its `first`/`last` limit, then divide by 100 and
+ * round to nearest, minimum 1 — is described in the docs as rough. Ticket 0023
+ * measured it exact in 8 of 8 successful probes, including the round-to-nearest
+ * edge (101 connections → 1, not 2) and a 105-point query.
+ *
+ * Worth computing rather than reading back off the response, because the one
+ * response that cannot tell you is the one that matters: a timed-out GraphQL
+ * query is billed its **full declared cost plus ten** — 105 measured as 115,
+ * twice — on a 502 that carries no `x-ratelimit-*` headers at all.
+ */
+export function pointCost(connections: number): number {
+  return Math.max(1, Math.round(connections / 100));
+}
+
+/**
+ * `SCAN_QUERY`'s declared cost at a given page size.
+ *
+ * `search` is one request; the two connections inside `PR_FIELDS` —
+ * `latestOpinionatedReviews(first: 100)` and `commits(last: 1)` — are each
+ * enclosed by it and so cost one request per node. 201 connections at
+ * `first: 100`, which is **2** points, measured. Note that this corrects the
+ * fetch map's "2 GraphQL requests per provider at cost 1 each": a sync is 4
+ * points per provider, not 2.
+ */
+export function scanCost(first: number): number {
+  return pointCost(1 + 2 * first);
+}
+
 /** The two halves of a scan. Order is the order they are rendered in. */
 export const SCAN_FILTERS = ["review-requested:@me", "involves:@me"] as const;
 
@@ -93,6 +125,18 @@ query Census($owner: String!, $name: String!, $first: Int!, $after: String) {
     }
   }
 }`;
+
+/**
+ * `CENSUS_QUERY`'s declared cost at a given page size.
+ *
+ * `pullRequests` is one request; the nested `reviews` connection costs one per
+ * node whatever `REVIEW_PAGE` is, because only the *enclosing* `first` counts.
+ * 101 connections at `first: 100`, which rounds to **1** point, measured — and
+ * is why a timed-out census page costs 11 rather than 115.
+ */
+export function censusCost(first: number): number {
+  return pointCost(1 + first);
+}
 
 /**
  * Splits `owner/name` for the census query's two variables. Validated here, at

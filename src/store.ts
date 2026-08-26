@@ -40,9 +40,10 @@ import {
   type Provider,
   type PullRequest,
 } from "./domain";
+import type { ForgeRequest } from "./traffic";
 
 /** Bumped whenever the schema or the shape of a stored PR changes. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /**
  * The oldest schema version whose stored `pr` payloads this build can still
@@ -218,6 +219,41 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT NOT NULL PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- v6. Every HTTP request to a forge, as it happened. Append-only, bounded, and
+-- diagnostic: nothing reads it to make a decision yet.
+--
+-- It exists because a throttle was survived and then lost. census_run holds one
+-- row per project and a later successful run overwrites it, so the 403 the
+-- driver hit left no trace at all — see wayfinder ticket 0027.
+--
+-- Every rate-limit column is nullable, and that is load-bearing rather than
+-- lazy: a GitHub 502 carries no x-ratelimit headers at all, and a 403 rate
+-- limit carries the full set reading limit 0, used 0, remaining 0. A missing
+-- header stored as 0 would fabricate an exhausted budget. The headers and body
+-- columns are written on failures only; a success is one thin row, which is
+-- what makes remaining-against-time affordable to keep.
+CREATE TABLE IF NOT EXISTS forge_request (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider     TEXT    NOT NULL,
+  at           TEXT    NOT NULL,
+  query        TEXT    NOT NULL,
+  ms           INTEGER NOT NULL,
+  ok           INTEGER NOT NULL,
+  -- NULL when there was no HTTP response at all: DNS, reset, abort.
+  status       INTEGER,
+  -- Declared before sending. NULL for GitLab, which has no point model.
+  cost         INTEGER,
+  remaining    INTEGER,
+  bucket       TEXT,
+  request_id   TEXT,
+  retry_after  TEXT,
+  runtime      TEXT,
+  content_type TEXT,
+  detail       TEXT,
+  headers      TEXT,
+  body         TEXT
+);
 `;
 
 /**
@@ -286,6 +322,38 @@ export interface CensusRun {
   failed: string | null;
   /** True when paging hit its ceiling, so the stored rows are a prefix. */
   truncated: boolean;
+}
+
+/**
+ * One recorded forge request, on the way out of `forge_request`.
+ *
+ * The stored shape, not `ForgeRequest`: the log is read for diagnosis, so the
+ * columns come back flat and every absent signal stays null.
+ */
+export interface RecordedRequest {
+  id: number;
+  /**
+   * Kept as text, not narrowed to `Provider`: this table is evidence, and a row
+   * whose provider cannot be read is evidence that something wrote it.
+   */
+  provider: string;
+  at: string;
+  query: string;
+  ms: number;
+  ok: boolean;
+  status: number | null;
+  cost: number | null;
+  remaining: number | null;
+  bucket: string | null;
+  requestId: string | null;
+  retryAfter: string | null;
+  runtime: string | null;
+  contentType: string | null;
+  detail: string | null;
+  /** Allowlisted response headers, failures only. */
+  headers: Record<string, string>;
+  /** First bytes of a failing body. */
+  body: string | null;
 }
 
 /**
@@ -377,6 +445,26 @@ interface CensusRunRow {
   truncated: number;
 }
 
+interface ForgeRequestRow {
+  id: number;
+  provider: string;
+  at: string;
+  query: string;
+  ms: number;
+  ok: number;
+  status: number | null;
+  cost: number | null;
+  remaining: number | null;
+  bucket: string | null;
+  request_id: string | null;
+  retry_after: string | null;
+  runtime: string | null;
+  content_type: string | null;
+  detail: string | null;
+  headers: string | null;
+  body: string | null;
+}
+
 interface ContributorRow {
   provider: string;
   username: string;
@@ -398,6 +486,41 @@ const text = (raw: unknown): string => (typeof raw === "string" ? sanitize(raw) 
 
 const stamp = (raw: unknown): string | null =>
   typeof raw === "string" && raw !== "" ? sanitize(raw) : null;
+
+/**
+ * The allowlisted headers of a recorded failure, on the way out.
+ *
+ * Parsed defensively for the reason every read in this file is: the file is on
+ * disk and therefore untrusted. An unreadable blob reads as no headers rather
+ * than throwing, because the row it belongs to is a diagnosis of something that
+ * already went wrong.
+ */
+function storedHeaders(raw: string | null): Record<string, string> {
+  if (raw === null || raw === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parsed)) {
+    if (typeof value === "string") headers[sanitize(name)] = sanitize(value);
+  }
+  return headers;
+}
+
+/**
+ * How many rows of request log to keep, and how often to enforce it.
+ *
+ * A census is ~55 requests and a sync is 4, so 5,000 rows is roughly ninety
+ * censuses of history — long enough to see a throttle that fired last week,
+ * short enough that the table never becomes the biggest thing in the file.
+ * Trimming every 128 inserts keeps the DELETE off the hot path.
+ */
+const REQUEST_LOG_KEEP = 5000;
+const REQUEST_LOG_TRIM = 128;
 
 /**
  * A stored activity mark, on the way out.
@@ -566,6 +689,16 @@ SELECT provider,
 `;
 
 export class Store {
+  /** Requests recorded by this handle, counted only to pace the log's trim. */
+  private trimmed = 0;
+
+  /**
+   * Set by `close`. Only the traffic log reads it: a sink can outlive the handle
+   * it points at when a concurrent request installs and stands down out of
+   * order, and a request must not fail because of it.
+   */
+  private closed = false;
+
   private constructor(private readonly db: Database) {}
 
   static async open(path = storePath()): Promise<Store> {
@@ -706,6 +839,7 @@ export class Store {
       // A checkpoint can legitimately fail if another process holds a read
       // snapshot. Losing it costs tidiness, not data.
     }
+    this.closed = true;
     this.db.close();
   }
 
@@ -1062,6 +1196,93 @@ export class Store {
           },
         ];
       });
+  }
+
+  /**
+   * Appends one forge request to the diagnostic log, and keeps it bounded.
+   *
+   * Written per request rather than buffered and flushed, deliberately: a
+   * throttle during a two-minute census is exactly when nobody is watching a
+   * terminal, and an in-memory buffer would lose the one row that matters to a
+   * Ctrl-C. One prepared INSERT holds the write lock for a fraction of a
+   * millisecond, against the tens of milliseconds `writeCensus` already takes.
+   *
+   * `Store` satisfies `TrafficSink` by having this method, which is the whole
+   * coupling between the store and the two HTTP paths.
+   */
+  recordRequest(request: ForgeRequest): void {
+    if (this.closed) return;
+    const { signals } = request;
+    this.db
+      .query(
+        "INSERT INTO forge_request (provider, at, query, ms, ok, status, cost, remaining, bucket, request_id, retry_after, runtime, content_type, detail, headers, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        request.provider,
+        request.at,
+        request.query,
+        request.ms,
+        request.detail === null ? 1 : 0,
+        request.status,
+        request.cost,
+        signals.remaining,
+        signals.bucket,
+        signals.requestId,
+        signals.retryAfter,
+        signals.runtime,
+        signals.contentType,
+        request.detail,
+        // Only worth the bytes on a failure: on a success the interesting
+        // signals are already in their own columns.
+        request.detail === null ? null : JSON.stringify(signals.headers),
+        request.body,
+      );
+    // Trimmed here rather than on open, because the run that overruns the bound
+    // is a single long census inside one process. Every REQUEST_LOG_TRIM rows,
+    // so the common case is an insert and nothing else.
+    this.trimmed += 1;
+    if (this.trimmed % REQUEST_LOG_TRIM === 0) {
+      this.db
+        .query<never, [number]>(
+          "DELETE FROM forge_request WHERE id <= (SELECT max(id) FROM forge_request) - ?",
+        )
+        .run(REQUEST_LOG_KEEP);
+    }
+  }
+
+  /**
+   * The request log, newest first.
+   *
+   * Read for diagnosis — the whole point of the table — so nothing is filtered
+   * out: a row that cannot name its provider is still evidence that something
+   * wrote it.
+   */
+  requests(limit = 100): RecordedRequest[] {
+    return this.db
+      .query<
+        ForgeRequestRow,
+        [number]
+      >("SELECT * FROM forge_request ORDER BY id DESC LIMIT ?")
+      .all(limit)
+      .map((row) => ({
+        id: row.id,
+        provider: text(row.provider),
+        at: text(row.at),
+        query: text(row.query),
+        ms: toCount(row.ms),
+        ok: row.ok === 1,
+        status: row.status,
+        cost: row.cost,
+        remaining: row.remaining,
+        bucket: stamp(row.bucket),
+        requestId: stamp(row.request_id),
+        retryAfter: stamp(row.retry_after),
+        runtime: stamp(row.runtime),
+        contentType: stamp(row.content_type),
+        detail: stamp(row.detail),
+        headers: storedHeaders(row.headers),
+        body: stamp(row.body),
+      }));
   }
 
   contributors(): Contributor[] {

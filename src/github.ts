@@ -31,13 +31,22 @@ import {
 import {
   buildSearchQuery,
   CENSUS_QUERY,
+  censusCost,
   isValidRepo,
+  scanCost,
   SCAN_FILTERS,
   SCAN_QUERY,
   splitRepo,
   type ScanFilter,
 } from "./query";
 import type { ProviderClient, ProviderScan } from "./providers";
+import {
+  captureBody,
+  captureSignals,
+  NO_SIGNALS,
+  recordTraffic,
+  redact,
+} from "./traffic";
 
 const ENDPOINT = "https://api.github.com/graphql";
 const PAGE_SIZE = 100;
@@ -90,31 +99,77 @@ export async function githubToken(): Promise<string> {
 
 /**
  * The one HTTP path to GitHub. Both the scan and the census go through it, so
- * the two failure shapes below are handled in exactly one place.
+ * the two failure shapes below are handled in exactly one place — and so every
+ * request prq makes, successful or not, is recorded in exactly one place.
+ *
+ * `shape` is what the log needs and the query text cannot supply: the name of
+ * the query and the points it declared before being sent. Nothing here retries,
+ * paces or classifies; a failure fails exactly as it did before it was watched.
  */
 async function post<T>(
   token: string,
   query: string,
   variables: Record<string, string | number | null>,
+  shape: { name: string; cost: number },
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch(ENDPOINT, {
-    method: "POST",
-    headers: {
-      authorization: `bearer ${token}`,
-      "content-type": "application/json",
-      "user-agent": "prq",
-    },
-    body: JSON.stringify({ query, variables }),
-    signal,
-  });
+  const at = new Date().toISOString();
+  const started = performance.now();
+  const common = {
+    provider: "github",
+    query: shape.name,
+    cost: shape.cost,
+    at,
+  } as const;
+
+  let response: Response;
+  try {
+    response = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: {
+        authorization: `bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "prq",
+      },
+      body: JSON.stringify({ query, variables }),
+      signal,
+    });
+  } catch (error) {
+    // A request that never got a response is still traffic. Unrecorded, a reset
+    // connection and a throttle are the same silence in the log.
+    recordTraffic({
+      ...common,
+      ms: Math.round(performance.now() - started),
+      status: null,
+      detail: sanitize(error instanceof Error ? error.message : String(error)),
+      body: null,
+      signals: NO_SIGNALS,
+    });
+    throw error;
+  }
 
   const body = await response.text();
+  const observed = {
+    ...common,
+    ms: Math.round(performance.now() - started),
+    status: response.status,
+    signals: captureSignals(response.headers),
+  };
+  /**
+   * Records the failure, then fails as this path always has. Redacted once, so
+   * the stored row and the thrown message cannot disagree about the secret.
+   */
+  const refuse = (message: string): never => {
+    const detail = redact(message, token);
+    recordTraffic({ ...observed, detail, body: captureBody(body, token) });
+    throw new GitHubError(detail);
+  };
 
   if (!response.ok) {
     // 502 arrives as an HTML error page, so report the status rather than
-    // trying to parse it.
-    throw new GitHubError(
+    // trying to parse it. A 403 does not: it is REST-shaped JSON from Varnish,
+    // which is why the body is captured above rather than read here.
+    return refuse(
       response.status === 502 || response.status === 504
         ? `GitHub returned ${response.status} — the query exceeded its execution budget`
         : `GitHub returned ${response.status}`,
@@ -125,17 +180,20 @@ async function post<T>(
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new GitHubError("GitHub returned a non-JSON body");
+    return refuse("GitHub returned a non-JSON body");
   }
 
   // HTTP 200 with a partial payload: surface it rather than rendering holes.
   if (parsed.errors?.length) {
     const first = parsed.errors[0];
-    throw new GitHubError(
+    return refuse(
       `GitHub reported ${parsed.errors.length} error(s): ${first?.type ?? first?.message ?? "unknown"}`,
     );
   }
-  if (!parsed.data) throw new GitHubError("GitHub returned no data");
+  if (!parsed.data) return refuse("GitHub returned no data");
+  // The success is worth a row too, and nearly free: remaining-against-time is
+  // what turns "we got throttled sometimes" into a curve.
+  recordTraffic({ ...observed, detail: null, body: null });
   return parsed.data;
 }
 
@@ -173,6 +231,7 @@ async function runFilter(
       token,
       SCAN_QUERY,
       { q, first: PAGE_SIZE, after },
+      { name: "scan", cost: scanCost(PAGE_SIZE) },
       signal,
     );
     viewer = data.viewer.login;
@@ -413,6 +472,7 @@ export async function readRepoCensus(
         token,
         CENSUS_QUERY,
         { owner, name, first: CENSUS_PAGE_SIZE, after },
+        { name: "census", cost: censusCost(CENSUS_PAGE_SIZE) },
         signal,
       );
       const connection = data.repository?.pullRequests;

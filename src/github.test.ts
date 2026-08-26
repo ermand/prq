@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MAX_PAGES } from "./census";
 import { githubCensus, readRepoCensus, scan } from "./github";
+import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
+  observeTraffic(null);
 });
+
+/** Collects what the HTTP path recorded, in order. */
+function watchTraffic(): ForgeRequest[] {
+  const seen: ForgeRequest[] = [];
+  observeTraffic({ recordRequest: (request) => void seen.push(request) });
+  return seen;
+}
 
 interface PageSpec {
   nodes?: number;
@@ -542,5 +551,142 @@ describe("census mapping", () => {
     }));
     const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
     expect(census.reviews.map((review) => review.reviewer)).toEqual(["a"]);
+  });
+});
+
+describe("the request log", () => {
+  test("a throttle is recorded whole, headers and body intact", async () => {
+    // The live 403 shape ticket 0023 measured: REST-shaped JSON from Varnish
+    // rather than the HTML the 502 path assumes, no `retry-after` at all, and a
+    // degenerate header set reading limit 0, used 0, remaining 0.
+    const seen = watchTraffic();
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+        status: 403,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "x-github-request-id": "C4E2:1F3A:9A",
+          "x-ratelimit-limit": "0",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-used": "0",
+        },
+      })) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "token", null);
+
+    // The failure still fails exactly as it did before it was watched.
+    expect(census.failed).toInclude("GitHub returned 403");
+    expect(census.prs).toEqual([]);
+
+    expect(seen).toHaveLength(1);
+    const [request] = seen;
+    expect(request?.provider).toBe("github");
+    expect(request?.query).toBe("census");
+    expect(request?.status).toBe(403);
+    // Declared before sending, which is the only way the spend of a response
+    // carrying no rate-limit headers is ever visible.
+    expect(request?.cost).toBe(1);
+    expect(request?.detail).toInclude("403");
+    expect(request?.body).toInclude("API rate limit exceeded");
+    expect(request?.signals.requestId).toBe("C4E2:1F3A:9A");
+    // Zero because the server said zero, and the whole set is kept so a reader
+    // can tell this apart from a 502 that stated nothing.
+    expect(request?.signals.remaining).toBe(0);
+    expect(request?.signals.headers["x-ratelimit-limit"]).toBe("0");
+    expect(request?.signals.retryAfter).toBeNull();
+  });
+
+  test("a 502 records that it stated no budget at all", async () => {
+    const seen = watchTraffic();
+    globalThis.fetch = (async () =>
+      new Response("<html>502</html>", { status: 502 })) as unknown as typeof fetch;
+
+    await readRepoCensus("o/r", "token", null);
+
+    expect(seen[0]?.status).toBe(502);
+    // Absent, not exhausted. The distinction the table exists to keep.
+    expect(seen[0]?.signals.remaining).toBeNull();
+    expect(seen[0]?.body).toInclude("502");
+  });
+
+  test("a success is recorded too, with the budget it observed", async () => {
+    const seen = watchTraffic();
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4321 },
+            repository: {
+              pullRequests: {
+                totalCount: 0,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json", "x-ratelimit-remaining": "4321" },
+        },
+      )) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "token", null);
+
+    expect(census.failed).toBeNull();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.detail).toBeNull();
+    expect(seen[0]?.signals.remaining).toBe(4321);
+    // Nothing but the columns: a success body is the payload, not evidence.
+    expect(seen[0]?.body).toBeNull();
+    expect(seen[0]?.signals.headers).toEqual({
+      "content-type": "application/json",
+      "x-ratelimit-remaining": "4321",
+    });
+  });
+
+  test("every page of a walk is one row, and the scan declares its own cost", async () => {
+    const seen = watchTraffic();
+    stubFetch((call) => ({ nodes: 1, hasNextPage: call === 0, endCursor: "c" }));
+
+    await scan(["o/r"], "token");
+
+    // Two filters, one of them paged twice.
+    expect(seen).toHaveLength(3);
+    expect(seen.every((request) => request.query === "scan")).toBe(true);
+    expect(seen.every((request) => request.cost === 2)).toBe(true);
+  });
+
+  test("a request that never got a response is still a row", async () => {
+    const seen = watchTraffic();
+    globalThis.fetch = (async () => {
+      throw new TypeError("Unable to connect");
+    }) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "token", null);
+
+    expect(census.failed).toInclude("Unable to connect");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.status).toBeNull();
+    expect(seen[0]?.detail).toInclude("Unable to connect");
+    expect(seen[0]?.signals.headers).toEqual({});
+  });
+
+  test("a token echoed back is redacted before it is stored", async () => {
+    // These rows are written to a file that outlives the process, so the exact
+    // secret is replaced rather than a shape being guessed at.
+    const seen = watchTraffic();
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ errors: [{ message: "bad credential ghp_secret" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "ghp_secret", null);
+
+    expect(seen[0]?.body).toInclude("bad credential ***");
+    expect(seen[0]?.body).not.toInclude("ghp_secret");
+    expect(seen[0]?.detail).not.toInclude("ghp_secret");
+    expect(census.failed).not.toInclude("ghp_secret");
   });
 });

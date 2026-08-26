@@ -13,6 +13,7 @@ import type { PersonRule } from "../../../src/census";
 import type { Provider } from "../../../src/domain";
 import { resolveStorePath, Store } from "../../../src/store";
 import { openTracking } from "../../../src/tracking";
+import { currentTraffic, observeTraffic } from "../../../src/traffic";
 
 export interface StoreContext {
   /** From the store, never the config — see `tracking.ts`. */
@@ -30,10 +31,19 @@ export async function withStore<T>(
   const store = await Store.open(
     resolveStorePath(process.env.PRQ_STATE ?? config.statePath),
   );
+  // The sync route fetches, so this handle is the forge request log for as long
+  // as it is open.
+  const previous = observeTraffic(store);
   try {
     const tracking = openTracking(store, config, new Date());
     return await use(store, tracking);
   } finally {
+    // Requests are served concurrently and each one opens its own handle, so
+    // stand down only if nothing else installed itself in the meantime —
+    // clearing another request's sink would silence its log. A sink that
+    // outlives its handle is harmless: `recordRequest` returns early once the
+    // store is closed.
+    if (currentTraffic() === store) observeTraffic(previous);
     store.close();
   }
 }

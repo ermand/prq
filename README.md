@@ -393,6 +393,7 @@ OpenTUI's native core, not the application.
 | `src/query.ts` | the GraphQL for a GitHub scan and census |
 | `src/github.ts` | GitHub — two searches unioned, plus the census walk |
 | `src/gitlab.ts` | GitLab — one query, then a local involvement filter |
+| `src/traffic.ts` | what every forge request said: the seam the request log hangs on |
 | `src/store.ts` | SQLite state and census, baselines, migration, atomic commit |
 | `src/render.ts` | rows, buckets and the status line, all pure |
 | `src/tui.ts` | the OpenTUI dashboard |
@@ -412,6 +413,12 @@ The state database holds private repository names, PR titles, author logins and
 URLs. It is written `0600` inside a `0700` directory. `.gitignore` covers `*.db`,
 the SQLite WAL sidecars and `.prq/`; if you point `statePath` somewhere else,
 check that it is ignored there too.
+
+It also holds a bounded log of every request prq made to a forge — status,
+timing, rate-limit headers, and the first bytes of a failing body — so a throttle
+can be diagnosed after the fact instead of being guessed at. Response headers are
+allowlisted rather than copied, and the token is replaced in anything stored, but
+the rows do name the queries prq ran and when.
 
 The tool is **read-only against GitHub**. It never approves, comments, merges or
 requests review — the browser link is how you act.

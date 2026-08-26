@@ -13,6 +13,7 @@ import {
   verdictOf,
 } from "./gitlab";
 import { MAX_PAGES } from "./census";
+import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
 const realSpawn = Bun.spawn;
@@ -20,6 +21,7 @@ afterEach(() => {
   globalThis.fetch = realFetch;
   Bun.spawn = realSpawn;
   delete process.env.GITLAB_TOKEN;
+  observeTraffic(null);
 });
 
 const VIEWER = "ermandduro";
@@ -1046,5 +1048,87 @@ describe("a census under a lapsing OAuth token", () => {
 
     expect(calls.some((c) => c[1] === "api")).toBe(false);
     expect(seen[0]?.authorization).toBe("Bearer glpat-stored");
+  });
+});
+
+describe("the request log", () => {
+  test("a 429 is recorded with the bucket that refused it", async () => {
+    // The live shapes ticket 0025 measured: five lowercase `ratelimit-*` headers
+    // on every response, `ratelimit-name` naming the bucket charged, and a
+    // `text/plain` body that must never be parsed as JSON.
+    process.env.GITLAB_TOKEN = "t";
+    const seen: ForgeRequest[] = [];
+    observeTraffic({ recordRequest: (request) => void seen.push(request) });
+    globalThis.fetch = (async () =>
+      new Response("Retry later\n", {
+        status: 429,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "ratelimit-limit": "2000",
+          "ratelimit-name": "throttle_authenticated_api",
+          "ratelimit-observed": "2001",
+          "ratelimit-remaining": "0",
+          "retry-after": "60",
+          "x-request-id": "01JZ",
+        },
+      })) as unknown as typeof fetch;
+
+    const census = await gitlabCensus.censusRepo("g/s/p", null);
+
+    expect(census.failed).toInclude("GitLab returned 429");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.provider).toBe("gitlab");
+    expect(seen[0]?.query).toBe("census");
+    expect(seen[0]?.status).toBe(429);
+    // GitLab charges a flat request per request whatever the outcome, so there
+    // is no declared point cost to record — null, never zero.
+    expect(seen[0]?.cost).toBeNull();
+    expect(seen[0]?.signals.bucket).toBe("throttle_authenticated_api");
+    expect(seen[0]?.signals.remaining).toBe(0);
+    expect(seen[0]?.signals.retryAfter).toBe("60");
+    expect(seen[0]?.signals.requestId).toBe("01JZ");
+    expect(seen[0]?.body).toInclude("Retry later");
+  });
+
+  test("a complexity rejection keeps the runtime that tells it from a timeout", async () => {
+    // 34ms with no `data` key is a rejection; ~30s with partial data is a
+    // server-side timeout. Same status, opposite meanings, and `x-runtime` is
+    // the only free discriminator.
+    process.env.GITLAB_TOKEN = "t";
+    const seen: ForgeRequest[] = [];
+    observeTraffic({ recordRequest: (request) => void seen.push(request) });
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ errors: [{ message: "Query has complexity of 362" }] }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "ratelimit-remaining": "1998",
+            "x-runtime": "0.034691",
+          },
+        },
+      )) as unknown as typeof fetch;
+
+    await gitlabCensus.censusRepo("g/s/p", null);
+
+    expect(seen[0]?.status).toBe(200);
+    expect(seen[0]?.signals.runtime).toBe("0.034691");
+    expect(seen[0]?.detail).toInclude("complexity");
+    expect(seen[0]?.signals.remaining).toBe(1998);
+  });
+
+  test("a successful page is one thin row", async () => {
+    process.env.GITLAB_TOKEN = "t";
+    const seen: ForgeRequest[] = [];
+    observeTraffic({ recordRequest: (request) => void seen.push(request) });
+    serveCensus([{ nodes: [censusNode()] }]);
+
+    const census = await gitlabCensus.censusRepo("g/s/p", null);
+
+    expect(census.failed).toBeNull();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.detail).toBeNull();
+    expect(seen[0]?.body).toBeNull();
   });
 });

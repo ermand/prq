@@ -48,6 +48,13 @@ import {
   type ReviewAct,
 } from "./census";
 import type { ProviderClient, ProviderScan } from "./providers";
+import {
+  captureBody,
+  captureSignals,
+  NO_SIGNALS,
+  recordTraffic,
+  redact,
+} from "./traffic";
 
 const ENDPOINT = "https://gitlab.com/api/graphql";
 /** GraphQL complexity ceiling is 250; a rich selection passes at 50 and fails at 60. */
@@ -369,22 +376,62 @@ async function graphql<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
+  shape: string,
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch(ENDPOINT, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-      "user-agent": "prq",
-    },
-    body: JSON.stringify({ query, variables }),
-    signal,
-  });
+  const at = new Date().toISOString();
+  const started = performance.now();
+  // GitLab charges a flat one request per HTTP request whatever the outcome —
+  // a complexity rejection costs what a full page costs — so there is no
+  // declared point cost to record. That asymmetry with GitHub is measured, and
+  // it is why `cost` is nullable rather than zero.
+  const common = { provider: "gitlab", query: shape, cost: null, at } as const;
+
+  let response: Response;
+  try {
+    response = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "prq",
+      },
+      body: JSON.stringify({ query, variables }),
+      signal,
+    });
+  } catch (error) {
+    recordTraffic({
+      ...common,
+      ms: Math.round(performance.now() - started),
+      status: null,
+      detail: sanitize(error instanceof Error ? error.message : String(error)),
+      body: null,
+      signals: NO_SIGNALS,
+    });
+    throw error;
+  }
 
   const body = await response.text();
+  const observed = {
+    ...common,
+    ms: Math.round(performance.now() - started),
+    status: response.status,
+    signals: captureSignals(response.headers),
+  };
+  /**
+   * Records the failure, then fails as this path always has. Redacted once, so
+   * the stored row and the thrown message cannot disagree about the secret.
+   */
+  const refuse = (message: string): never => {
+    const detail = redact(message, token);
+    recordTraffic({ ...observed, detail, body: captureBody(body, token) });
+    throw new GitLabError(detail);
+  };
+
   if (!response.ok) {
-    throw new GitLabError(`GitLab returned ${response.status}`);
+    // A 429's body is `text/plain` "Retry later\n", never JSON, so there is
+    // nothing to parse here — the captured body above is the whole evidence.
+    return refuse(`GitLab returned ${response.status}`);
   }
   let parsed: {
     data?: unknown;
@@ -393,7 +440,7 @@ async function graphql<T>(
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new GitLabError("GitLab returned a non-JSON body");
+    return refuse("GitLab returned a non-JSON body");
   }
   if (parsed.errors?.length) {
     const first = parsed.errors[0];
@@ -401,11 +448,10 @@ async function graphql<T>(
     // sanitise the text when there is no code, because a server-supplied message
     // reaches the terminal.
     const detail = first?.extensions?.code ?? sanitize(first?.message ?? "unknown");
-    throw new GitLabError(
-      `GitLab reported ${parsed.errors.length} error(s): ${detail}`,
-    );
+    return refuse(`GitLab reported ${parsed.errors.length} error(s): ${detail}`);
   }
-  if (!parsed.data) throw new GitLabError("GitLab returned no data");
+  if (!parsed.data) return refuse("GitLab returned no data");
+  recordTraffic({ ...observed, detail: null, body: null });
   return parsed.data as T;
 }
 
@@ -489,6 +535,7 @@ export const gitlab: ProviderClient = {
       token,
       SCAN_QUERY,
       { paths: projects, first: PAGE_SIZE },
+      "scan",
       signal,
     );
     const viewer = data.currentUser?.username ?? "";
@@ -689,6 +736,7 @@ export const gitlabCensus: CensusClient = {
           token,
           CENSUS_QUERY,
           { path: repo, first: CENSUS_PAGE, after },
+          "census",
           signal,
         );
         const connection = data.project?.mergeRequests;
@@ -729,11 +777,10 @@ export const gitlabCensus: CensusClient = {
       // mark every repo unreachable on a cancelled census.
       if (signal?.aborted) throw error;
       const detail = sanitize(error instanceof Error ? error.message : String(error));
-      // A token this process holds must never reach output, and a failure message
-      // can carry server text. Replacing the exact secret is the only guard that
-      // does not depend on guessing its shape: `glpat-`, `gloas-` and OAuth
-      // bearers all differ.
-      failed = `gitlab: ${repo} census failed — ${token === "" ? detail : detail.split(token).join("***")}`;
+      // A token this process holds must never reach output, and a failure
+      // message can carry server text. `redact` is the same guard the HTTP path
+      // applies to what it stores, floor included.
+      failed = `gitlab: ${repo} census failed — ${redact(detail, token)}`;
     }
 
     return {

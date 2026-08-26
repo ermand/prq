@@ -7,6 +7,7 @@ import { diff } from "./changes";
 import { normalize, type PullRequest, type RawPullRequest } from "./domain";
 import { resolvePeople, type CensusPr, type CensusReview, type RepoCensus } from "./census";
 import { resolveStorePath, SCHEMA_VERSION, Store, storePath } from "./store";
+import { NO_SIGNALS, type ForgeRequest } from "./traffic";
 
 const AT = new Date("2026-06-01T00:00:00.000Z");
 
@@ -498,7 +499,10 @@ describe("migration", () => {
     const store = await Store.open(path);
     // @ts-expect-error — reading the private handle to assert the pragma.
     expect(store.db.query("PRAGMA user_version").get().user_version).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBe(5);
+    // Pinned so a schema bump has to come back here and say what it did to a v4
+    // file. v5 added the activity marks; v6 added `forge_request`, a new table
+    // and nothing else, so every row below still survives untouched.
+    expect(SCHEMA_VERSION).toBe(6);
 
     // Nothing stored changed shape, so the baseline is still diffable.
     const state = store.read("github");
@@ -1681,5 +1685,105 @@ describe("a person's activity mark", () => {
     expect(() => store.setPersonActive("", false, AT)).toThrow(/needs an id/);
     expect(store.personRules()).toEqual([]);
     store.close();
+  });
+});
+
+describe("the forge request log", () => {
+  const logged = (over: Partial<ForgeRequest> = {}): ForgeRequest => ({
+    provider: "github",
+    query: "census",
+    at: "2026-08-26T10:00:00.000Z",
+    ms: 7220,
+    status: 200,
+    cost: 1,
+    detail: null,
+    body: null,
+    signals: { ...NO_SIGNALS, remaining: 4998 },
+    ...over,
+  });
+
+  test("a failure round-trips with its headers and body", async () => {
+    const store = await mem();
+    store.recordRequest(
+      logged({
+        status: 403,
+        detail: "GitHub returned 403",
+        body: '{"message":"API rate limit exceeded"}',
+        signals: {
+          remaining: 0,
+          bucket: null,
+          requestId: "C4E2:1F3A",
+          retryAfter: null,
+          runtime: null,
+          contentType: "application/json",
+          headers: { "x-ratelimit-limit": "0", "x-ratelimit-remaining": "0" },
+        },
+      }),
+    );
+
+    const [row] = store.requests();
+    expect(row?.ok).toBe(false);
+    expect(row?.status).toBe(403);
+    expect(row?.cost).toBe(1);
+    expect(row?.remaining).toBe(0);
+    expect(row?.requestId).toBe("C4E2:1F3A");
+    expect(row?.detail).toBe("GitHub returned 403");
+    expect(row?.body).toInclude("API rate limit exceeded");
+    expect(row?.headers).toEqual({ "x-ratelimit-limit": "0", "x-ratelimit-remaining": "0" });
+    store.close();
+  });
+
+  test("an unstated budget stays unstated, and never reads as zero", async () => {
+    const store = await mem();
+    store.recordRequest(
+      logged({ status: 502, detail: "GitHub returned 502", body: "<html>", signals: NO_SIGNALS }),
+    );
+
+    const [row] = store.requests();
+    // The whole reason every rate-limit column is nullable: a 502 carries no
+    // rate-limit headers, and a 0 here would be an exhausted budget that never
+    // happened.
+    expect(row?.remaining).toBeNull();
+    expect(row?.bucket).toBeNull();
+    expect(row?.retryAfter).toBeNull();
+    expect(row?.headers).toEqual({});
+    store.close();
+  });
+
+  test("a success is stored without headers or a body", async () => {
+    const store = await mem();
+    store.recordRequest(logged());
+
+    const [row] = store.requests();
+    expect(row?.ok).toBe(true);
+    expect(row?.remaining).toBe(4998);
+    expect(row?.headers).toEqual({});
+    expect(row?.body).toBeNull();
+    store.close();
+  });
+
+  test("newest first, and the log stays bounded", async () => {
+    const store = await mem();
+    // Past the 5,000-row bound and past a trim interval, so the DELETE runs.
+    for (let i = 0; i < 5200; i++) {
+      store.recordRequest(logged({ ms: i }));
+    }
+
+    const rows = store.requests(3);
+    expect(rows.map((row) => row.ms)).toEqual([5199, 5198, 5197]);
+    // @ts-expect-error — reading the private handle to count what survived.
+    const { n } = store.db.query("SELECT count(*) AS n FROM forge_request").get();
+    expect(n).toBeLessThanOrEqual(5128);
+    expect(n).toBeGreaterThanOrEqual(5000);
+    store.close();
+  });
+
+  test("a closed handle records nothing rather than throwing", async () => {
+    // The web server opens a handle per request and installs it as the sink, so
+    // a sink can outlive its handle when two requests overlap. That must not
+    // reach the fetch it was observing.
+    const store = await mem();
+    store.close();
+    expect(() => store.recordRequest(logged())).not.toThrow();
   });
 });

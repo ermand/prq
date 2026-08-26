@@ -3,8 +3,8 @@ id: 0027
 title: Record what a throttle actually said
 parent: map-fetch
 type: task
-status: open
-assignee: ~
+status: closed
+assignee: Main
 blocked_by: []
 ---
 
@@ -83,3 +83,69 @@ signals live, so this ticket no longer has to guess what is worth capturing:
   before sending.
 - **`x-runtime` is the discriminator on GitLab**, 34ms for a complexity
   rejection against ~30s for a server-side timeout. Capture it; it is free.
+
+## What was built, and what it measured (2026-08-26)
+
+**Closed.** Both providers record every request; four live shapes are in the
+table, two of them failures forced deliberately and cheaply.
+
+### The shape of it
+
+- **`src/traffic.ts`** is the observation seam: `observeTraffic(sink)` installs a
+  sink, `recordTraffic(request)` hands one row to it, `captureSignals(headers)`
+  allowlists what a response said. It classifies nothing and retries nothing —
+  [0030](./0030-throttle-classes.md)'s decisions are untouched. With no sink
+  installed the whole thing is one null check, which is why the 506-test suite
+  did not need to learn about it.
+- **One row per HTTP request, written at the two HTTP paths**, so no future
+  caller can fetch without being seen: `post()` in `src/github.ts` and
+  `graphql()` in `src/gitlab.ts`. Failures record status, allowlisted headers,
+  the first 500 bytes of the body, the elapsed ms and the declared cost; a
+  success records the same minus headers and body.
+- **`forge_request`, schema v6** — additive, so a v5 file keeps every row.
+  Written per request rather than buffered: a throttle inside a 2m21s census is
+  exactly when nobody is watching a terminal, and a buffer loses that row to a
+  Ctrl-C. Bounded at 5,000 rows (~90 censuses), trimmed every 128 inserts.
+- **The sink is installed by whoever owns the store** — `main()` in `src/cli.ts`,
+  and `withStore` for the web server, which restores the previous sink only if it
+  is still the installed one. A sink outliving its handle is harmless:
+  `recordRequest` returns early once the store is closed.
+- **`pointCost`, `scanCost` and `censusCost` in `src/query.ts`** compute the
+  declared cost before sending, and `src/query.test.ts` pins the formula to all
+  eight of 0023's measured rows. This is the only way the spend of a timed-out
+  query — declared cost + 10, on a response carrying no rate-limit headers — is
+  ever visible.
+
+### Live evidence, all four shapes
+
+| Forced | Status | What was captured |
+| --- | --- | --- |
+| Bad GitHub token | 401 | `x-github-request-id`, `content-type`, REST-shaped `{"message":"Bad credentials"}` body, declared cost 2 — and **`remaining` null**: a 401 carries no `x-ratelimit-*` at all |
+| Real sync | 200 ×2 | `remaining` 4967 then 4965, 969ms and 1011ms — the trail the whole table exists for |
+| Real census, 336 PRs | 200 ×4 | cost **1** per page as 0023 measured, `remaining` 4964 → 4961, and **8.90s on page 3** |
+| Bad GitLab token | 401 | `ratelimit-name: throttle_unauthenticated_api`, `ratelimit-remaining: 499` of 500, `x-runtime: 0.030746`, `cost` **null** |
+
+Three findings the instrumentation produced on its first run:
+
+- **0025's per-IP finding reproduced independently.** A dead GitLab token's 401
+  came back billed to `throttle_unauthenticated_api` with 499 of 500 left, from
+  code rather than from a probe. Retrying one of those burns a bucket shared with
+  every other tool on the machine.
+- **The census page is one field from the 502 path, confirmed from the log.**
+  A real page took **8.90s** against the ~10.7s termination boundary, on a
+  336-PR project — not the 3309-PR one 0023 measured at 9.32s. This is now
+  observable continuously rather than during a probe.
+- **A 401 states no budget.** An eighth failure shape for 0023's table, and
+  another reason `remaining` had to be nullable: absent, not exhausted.
+
+### Corrected on the way through
+
+- **The sync is 4 points per provider, not 2.** `scanCost(100)` is 2, and a scan
+  is two requests. The fetch map's Measured section still says cost 1 each; 0023
+  had already caught it, and the arithmetic now lives in `src/query.ts` beside
+  the query it describes.
+- **`redact` grew a floor.** `gitlabCensus` replaced the token in failure text by
+  `split`/`join` with no length guard, so a one-character token turned "GitLab
+  returned 429" into "Gi***Lab re***urned 429" — caught by a test whose token
+  was `t`. Anything shorter than 8 characters is not treated as a secret, and
+  both providers now share the one guard.

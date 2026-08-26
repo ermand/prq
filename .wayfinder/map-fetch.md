@@ -50,12 +50,16 @@ Notes.
     with 51 `errors[]` entries, and a token that has expired mid-operation. A
     GitHub-only queue would grow a parallel mechanism for the second provider.
 - **Measured while charting — do not re-litigate**:
-  - **One HTTP path, no retry, no backoff, no `Retry-After`.** `post()` in
-    `src/github.ts:95-140` handles 502/504, non-JSON bodies and `errors[]`.
-    A 403 or 429 falls straight through to `GitHub returned 403`.
-  - **Rate-limit telemetry is already collected and thrown away.**
-    `rateLimit { cost, remaining }` is accumulated at `src/github.ts:180-181`
-    and returned in `FilterResult`; it gates nothing.
+  - ~~**One HTTP path, no retry, no backoff, no `Retry-After`.**~~ Still one HTTP
+    path per provider, and still no retry, no backoff and no `Retry-After` — but
+    it is no longer unwatched. `post()` and `graphql()` record every request
+    through `src/traffic.ts` as of
+    [0027](./tickets/0027-record-a-throttle.md); a 403 or 429 still falls
+    straight through to `GitHub returned 403`, and now says so in a row.
+  - ~~**Rate-limit telemetry is already collected and thrown away.**~~ **Kept
+    since 0027.** `rateLimit { cost, remaining }` still gates nothing, but the
+    headers do reach `forge_request`, and the declared cost is computed before
+    sending rather than read back afterwards.
   - **The primary budget is not the wall.** Live at charting time: GraphQL
     `5000/5000`, core `4999/5000`. A whole census measured ~55 points, so
     exhausting 5000 would take ~90 censuses in one hour. **Named on 2026-08-26:
@@ -72,8 +76,10 @@ Notes.
   - **A failed census keeps its rows but loses its age.** `writeCensus` returns
     early on `failed !== null` (`src/store.ts:918`) *after* having already
     replaced the `census_run` row — so a throttle overwrites `at`.
-  - **The sync is 2 GraphQL requests per provider at cost 1 each**, run 29 times
-    in 7 days. It cannot be the throttle source unless something re-fires it.
+  - **The sync is 2 GraphQL requests per provider**, run 29 times in 7 days.
+    **Corrected 2026-08-26**: at cost **2** each, not 1, so 4 points per
+    provider — measured in 0023, computed in `scanCost`, and now recorded on
+    every request. It cannot be the throttle source unless something re-fires it.
   - **HTTP caching is not available on the current transport, and now for a
     measured reason.** GitHub's `POST /graphql` emits no `etag`,
     `last-modified` or `cache-control`, and ignores `If-None-Match` *while
@@ -161,6 +167,21 @@ Notes.
   full-corpus rescan, ~60ms of the 92ms, paid 20 times per run. An incremental
   census writing a five-row delta still pays it unless it is hoisted or made
   incremental.
+- [Record what a throttle actually said](./tickets/0027-record-a-throttle.md)
+  — **built and live.** Every request to either forge now leaves a row in
+  `forge_request` (schema v6): status, allowlisted headers, declared cost, ms,
+  and on a failure the first 500 bytes of the body. `src/traffic.ts` is the
+  observation seam; the two HTTP paths write through it, so no future caller can
+  fetch unseen. Nothing classifies, retries or paces — that is still 0030's.
+  Four live shapes are recorded, two forced cheaply: a GitHub 401 (**no
+  `x-ratelimit-*` at all** — an eighth shape for 0023's table), a real sync
+  (remaining 4967 → 4965), a real 4-page census (**cost 1 per page, 8.90s on one
+  of them**, against the ~10.7s 502 boundary), and a GitLab 401 that came back
+  billed to `throttle_unauthenticated_api` with 499 of 500 left — reproducing
+  0025's per-IP finding from code rather than from a probe. Declared cost is now
+  computed before sending (`pointCost` in `src/query.ts`, pinned to all eight of
+  0023's measured rows), which also settles the map's "2 points per sync" line
+  below: **it is 4 per provider**.
 
 ## Not yet specified
 
