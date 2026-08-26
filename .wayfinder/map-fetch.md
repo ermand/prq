@@ -199,6 +199,24 @@ Notes.
   `contributor` is rebuilt once per run instead of once per project. **GitLab
   stays whole on purpose** — its connection is `created_at DESC`, so the only
   early stop available would silently stop revisiting old merge requests.
+- [How a throttle is classified, and what each class does](./tickets/0030-throttle-classes.md)
+  — **six classes, and the two the ticket listed first collapse into one.**
+  `src/throttle.ts`: `throttled` waits a **stated** interval up to 15s and
+  otherwise reports — a throttle that names no interval is never guessed at;
+  `too-fat` **halves the page** to a floor of 25 and never waits, because an
+  identical query 502'd identically four times 60s apart while `first: 25`
+  returned 200 in 5.88s; `denied` and `broken` do nothing; `transient` backs off
+  500ms doubling with jitter, three attempts; `cancelled` propagates at once.
+  Retries are priced in **points** — a failed GitHub attempt costs `declared + 10`
+  against a 40-point budget, GitLab's cost nothing because it bills a flat
+  request — so one policy runs on two price models. The split the ticket asked
+  about is structural: provider-wide classes are handled inside the transport,
+  `too-fat` is handed back to the walk, because only the walk owns a page size.
+  Verified live: `denied` in one attempt, `transient` in three with backoff, both
+  printed on stderr as they happened. **A live 502 could not be forced with prq's
+  own query** — `CENSUS_QUERY` at `first: 100` against `golang/go` returned 200 in
+  1.5s at cost 1 — so the execution wall is not close today; the mechanism is
+  loaded for whoever enriches the census selection.
 
 ## Not yet specified
 

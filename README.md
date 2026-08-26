@@ -235,6 +235,26 @@ It writes its own tables. A census never touches the board's rows, and a sync
 never touches the census — one is fast, ego-scoped and destructive, the other is
 slow, repo-wide and accumulative.
 
+### When a forge says no
+
+Every request to GitHub or GitLab goes through one path per provider, and every
+failure that comes back is classified before anything is done about it. What
+happens next depends only on which kind it is:
+
+| | prq does |
+| --- | --- |
+| **Rate limited** | waits the interval the response stated, if that is 15s or less. Otherwise it says so and stops — it never sleeps on a number nobody sent |
+| **Query too heavy** (a 502, or GitLab rejecting the complexity) | **halves the page** and asks again, down to 25. Waiting does not help: the identical query fails identically, and a smaller one succeeds |
+| **Credential dead** | stops. Retrying a dead token cannot work, and on GitLab it is billed to a per-IP bucket shared with your other tools |
+| **Network failure** | backs off 500ms, doubling, three attempts |
+| **Bad query** | stops. No amount of retrying fixes a question the forge refuses |
+| **Ctrl-C** | stops immediately, including out of a wait |
+
+`prq sync` and `prq census` print every failed attempt as it happens — the class,
+the attempt number, and any `retry-after` — because a silent pause is
+indistinguishable from a hang. Stopping early is cheap: the census is
+incremental, so the next run picks up from the same place.
+
 ### Projects
 
 `/repos` lists every censused project with its totals, and one project opens a
@@ -417,6 +437,7 @@ OpenTUI's native core, not the application.
 | `src/github.ts` | GitHub — two searches unioned, plus the census walk |
 | `src/gitlab.ts` | GitLab — one query, then a local involvement filter |
 | `src/traffic.ts` | what every forge request said: the seam the request log hangs on |
+| `src/throttle.ts` | what a failure *is*, and whether to wait, ask for less, or stop |
 | `src/store.ts` | SQLite state and census, baselines, migration, atomic commit |
 | `src/render.ts` | rows, buckets and the status line, all pure |
 | `src/tui.ts` | the OpenTUI dashboard |

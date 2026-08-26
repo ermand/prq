@@ -43,7 +43,7 @@ import {
 import type { ForgeRequest } from "./traffic";
 
 /** Bumped whenever the schema or the shape of a stored PR changes. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /**
  * The oldest schema version whose stored `pr` payloads this build can still
@@ -255,6 +255,10 @@ CREATE TABLE IF NOT EXISTS forge_request (
   status       INTEGER,
   -- Declared before sending. NULL for GitLab, which has no point model.
   cost         INTEGER,
+  -- v8. 1-based; above 1 means the transport retried this request.
+  attempt      INTEGER NOT NULL DEFAULT 1,
+  -- v8. Which of the six classes in throttle.ts this was. NULL on success.
+  failure      TEXT,
   remaining    INTEGER,
   bucket       TEXT,
   request_id   TEXT,
@@ -363,6 +367,10 @@ export interface RecordedRequest {
   ok: boolean;
   status: number | null;
   cost: number | null;
+  /** 1-based; above 1 means the transport retried. */
+  attempt: number;
+  /** Which of throttle.ts's classes this was, or null on success. */
+  failure: string | null;
   remaining: number | null;
   bucket: string | null;
   requestId: string | null;
@@ -476,6 +484,8 @@ interface ForgeRequestRow {
   ok: number;
   status: number | null;
   cost: number | null;
+  attempt: number;
+  failure: string | null;
   remaining: number | null;
   bucket: string | null;
   request_id: string | null;
@@ -841,6 +851,19 @@ export class Store {
         if (!this.hasColumn("census_run", column)) {
           this.db.run(`ALTER TABLE census_run ADD COLUMN ${column} TEXT`);
         }
+      }
+    }
+
+    // v7's request log knew nothing about classes or attempts, because nothing
+    // classified yet (ticket 0030). A row written then was attempt 1 by
+    // definition — there were no retries — and its class was never decided, so
+    // `failure` stays NULL rather than being guessed from the status.
+    if (!fresh && version < 8) {
+      if (!this.hasColumn("forge_request", "attempt")) {
+        this.db.run("ALTER TABLE forge_request ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1");
+      }
+      if (!this.hasColumn("forge_request", "failure")) {
+        this.db.run("ALTER TABLE forge_request ADD COLUMN failure TEXT");
       }
     }
 
@@ -1348,7 +1371,7 @@ export class Store {
     const { signals } = request;
     this.db
       .query(
-        "INSERT INTO forge_request (provider, at, query, ms, ok, status, cost, remaining, bucket, request_id, retry_after, runtime, content_type, detail, headers, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO forge_request (provider, at, query, ms, ok, status, cost, attempt, failure, remaining, bucket, request_id, retry_after, runtime, content_type, detail, headers, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         request.provider,
@@ -1358,6 +1381,8 @@ export class Store {
         request.detail === null ? 1 : 0,
         request.status,
         request.cost,
+        request.attempt,
+        request.failure,
         signals.remaining,
         signals.bucket,
         signals.requestId,
@@ -1406,6 +1431,8 @@ export class Store {
         ok: row.ok === 1,
         status: row.status,
         cost: row.cost,
+        attempt: toCount(row.attempt),
+        failure: stamp(row.failure),
         remaining: row.remaining,
         bucket: stamp(row.bucket),
         requestId: stamp(row.request_id),

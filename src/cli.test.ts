@@ -121,7 +121,15 @@ describe("syncProvider", () => {
 
     let call = 0;
     globalThis.fetch = (async () => {
-      if (call++ === 0) return new Response("<html>502</html>", { status: 502 });
+      // A 401, not a 502: since ticket 0030 a 502 means "ask for less" and the
+      // walk retries with a smaller page, so it is no longer a way to make one
+      // half of a scan fail.
+      if (call++ === 0) {
+        return new Response(JSON.stringify({ message: "Bad credentials" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
       return new Response(
         JSON.stringify({
           data: {

@@ -21,6 +21,8 @@ const request = (over: Partial<ForgeRequest> = {}): ForgeRequest => ({
   ms: 12,
   status: 200,
   cost: 2,
+  attempt: 1,
+  failure: null,
   detail: null,
   body: null,
   signals: NO_SIGNALS,

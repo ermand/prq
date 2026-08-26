@@ -45,6 +45,15 @@ import {
 } from "./query";
 import type { ProviderClient, ProviderScan } from "./providers";
 import {
+  attemptCost,
+  classify,
+  ForgeError,
+  RETRY_POINT_BUDGET,
+  retryDelay,
+  sleep,
+  thinning,
+} from "./throttle";
+import {
   captureBody,
   captureSignals,
   NO_SIGNALS,
@@ -76,7 +85,14 @@ interface SearchResponse {
   };
 }
 
-export class GitHubError extends Error {}
+/**
+ * A GitHub failure, with what kind of failure it was.
+ *
+ * `broken` by default, which is the safe default: it is the one class nothing
+ * ever retries. Anything genuinely retryable is classified from the response, in
+ * `attemptPost` below.
+ */
+export class GitHubError extends ForgeError {}
 
 export async function githubToken(): Promise<string> {
   const fromEnv = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
@@ -102,19 +118,23 @@ export async function githubToken(): Promise<string> {
 }
 
 /**
- * The one HTTP path to GitHub. Both the scan and the census go through it, so
- * the two failure shapes below are handled in exactly one place — and so every
- * request prq makes, successful or not, is recorded in exactly one place.
+ * One HTTP round trip to GitHub, recorded whatever happens.
  *
- * `shape` is what the log needs and the query text cannot supply: the name of
- * the query and the points it declared before being sent. Nothing here retries,
- * paces or classifies; a failure fails exactly as it did before it was watched.
+ * Every failure leaves by the same door — `refuse`, which classifies it, writes
+ * the row and throws a `GitHubError` carrying both the class and the wait the
+ * response asked for. That is what lets `post` above decide between waiting,
+ * giving up, and handing a thinner request back to the caller, without any of the
+ * response shapes leaking out of here.
+ *
+ * `shape` is what the log needs and the query text cannot supply: the name of the
+ * query and the points it declared before being sent.
  */
-async function post<T>(
+async function attemptPost<T>(
   token: string,
   query: string,
   variables: Record<string, string | number | null>,
   shape: { name: string; cost: number },
+  attempt: number,
   signal?: AbortSignal,
 ): Promise<T> {
   const at = new Date().toISOString();
@@ -124,6 +144,7 @@ async function post<T>(
     query: shape.name,
     cost: shape.cost,
     at,
+    attempt,
   } as const;
 
   let response: Response;
@@ -140,33 +161,51 @@ async function post<T>(
     });
   } catch (error) {
     // A request that never got a response is still traffic. Unrecorded, a reset
-    // connection and a throttle are the same silence in the log.
+    // connection and a throttle are the same silence in the log. The caller's own
+    // abort arrives here too, and is not the forge's fault.
+    const cancelled = signal?.aborted === true;
+    const detail = sanitize(error instanceof Error ? error.message : String(error));
+    const failure = cancelled ? "cancelled" : classify({ provider: "github", status: null, signals: NO_SIGNALS });
     recordTraffic({
       ...common,
       ms: Math.round(performance.now() - started),
       status: null,
-      detail: sanitize(error instanceof Error ? error.message : String(error)),
+      failure,
+      detail,
       body: null,
       signals: NO_SIGNALS,
     });
-    throw error;
+    if (cancelled) throw error;
+    throw new GitHubError(detail, failure, retryDelay(failure, attempt, NO_SIGNALS));
   }
 
   const body = await response.text();
+  const signals = captureSignals(response.headers);
   const observed = {
     ...common,
     ms: Math.round(performance.now() - started),
     status: response.status,
-    signals: captureSignals(response.headers),
+    signals,
   };
   /**
-   * Records the failure, then fails as this path always has. Redacted once, so
-   * the stored row and the thrown message cannot disagree about the secret.
+   * Records the failure, then fails. Redacted once, so the stored row and the
+   * thrown message cannot disagree about the secret.
    */
-  const refuse = (message: string): never => {
+  const refuse = (
+    message: string,
+    errors?: Array<{ message?: string; type?: string }>,
+    hasData?: boolean,
+  ): never => {
+    const failure = classify({
+      provider: "github",
+      status: response.status,
+      signals,
+      errors,
+      hasData,
+    });
     const detail = redact(message, token);
-    recordTraffic({ ...observed, detail, body: captureBody(body, token) });
-    throw new GitHubError(detail);
+    recordTraffic({ ...observed, failure, detail, body: captureBody(body, token) });
+    throw new GitHubError(detail, failure, retryDelay(failure, attempt, signals));
   };
 
   if (!response.ok) {
@@ -192,13 +231,55 @@ async function post<T>(
     const first = parsed.errors[0];
     return refuse(
       `GitHub reported ${parsed.errors.length} error(s): ${first?.type ?? first?.message ?? "unknown"}`,
+      parsed.errors,
+      // `data: null` is not partial data, so it is not the timeout shape.
+      parsed.data !== undefined && parsed.data !== null,
     );
   }
   if (!parsed.data) return refuse("GitHub returned no data");
   // The success is worth a row too, and nearly free: remaining-against-time is
   // what turns "we got throttled sometimes" into a curve.
-  recordTraffic({ ...observed, detail: null, body: null });
+  recordTraffic({ ...observed, failure: null, detail: null, body: null });
   return parsed.data;
+}
+
+/**
+ * The one HTTP path to GitHub, with the only retries prq performs.
+ *
+ * Both the scan and the census go through it, so the failure shapes are handled
+ * in exactly one place — and so is the decision not to make things worse. What it
+ * will do: wait out a stated throttle inside `WAIT_CEILING_MS`, and back off
+ * through a transient failure. What it deliberately will not do:
+ *
+ * - **Retry an execution-budget 502.** Measured: an identical query failed
+ *   identically four times, 60s apart, while thinning it to `first: 25` returned
+ *   200 in 5.88s. The class comes back to the caller, which owns the page size.
+ * - **Retry a credential or a bad query.** Neither improves, and on GitLab the
+ *   equivalent retry is billed to a bucket shared with every other tool.
+ * - **Spend more than `RETRY_POINT_BUDGET` points trying.** A timed-out query is
+ *   billed its declared cost plus ten, so a fat query degrades after one attempt
+ *   while prq's cost-1 census page has room for all of them.
+ * - **Sleep through a Ctrl-C.** The wait is abortable.
+ */
+async function post<T>(
+  token: string,
+  query: string,
+  variables: Record<string, string | number | null>,
+  shape: { name: string; cost: number },
+  signal?: AbortSignal,
+): Promise<T> {
+  let spent = 0;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await attemptPost<T>(token, query, variables, shape, attempt, signal);
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
+      if (!(error instanceof GitHubError) || error.waitMs === null) throw error;
+      spent += attemptCost("github", shape.cost);
+      if (spent > RETRY_POINT_BUDGET) throw error;
+      await sleep(error.waitMs, signal);
+    }
+  }
 }
 
 interface FilterResult {
@@ -224,6 +305,9 @@ async function runFilter(
   let remaining = Number.POSITIVE_INFINITY;
   let total = 0;
   let truncated: FilterResult["truncated"] = null;
+  // The scan page is the heavier of the two queries — cost 2, and 201 connections
+  // — so it is the one most likely to be asked for less.
+  let size = PAGE_SIZE;
 
   for (let page = 0; page < MAX_PAGES; page++) {
     // Annotated, not inferred. `after` is reassigned from this very response, so
@@ -231,13 +315,17 @@ async function runFilter(
     // `endCursor` -> `after` -> `data` and give up with an implicit `any`
     // (TS7022). The annotation cuts the cycle; a declared type on `after` does
     // not, because the literal is typed from its narrowed type.
-    const data: SearchResponse = await post<SearchResponse>(
-      token,
-      SCAN_QUERY,
-      { q, first: PAGE_SIZE, after },
-      { name: "scan", cost: scanCost(PAGE_SIZE) },
-      signal,
+    const thinned: { page: SearchResponse; first: number } = await thinning(size, (first) =>
+      post<SearchResponse>(
+        token,
+        SCAN_QUERY,
+        { q, first, after },
+        { name: "scan", cost: scanCost(first) },
+        signal,
+      ),
     );
+    size = thinned.first;
+    const data = thinned.page;
     viewer = data.viewer.login;
     total = data.search.issueCount;
     cost += data.rateLimit?.cost ?? 0;
@@ -486,20 +574,30 @@ async function searchCensus(
   const q = buildCensusSearch(repo, floor);
   let after: string | null = null;
 
+  // Held across pages: a project that needed a smaller page once will need it
+  // again, and re-learning that costs eleven points every time.
+  let size = CENSUS_PAGE_SIZE;
+
   for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
     signal?.throwIfAborted();
 
     // Annotated for the same reason the walks below are: `after` is reassigned
     // from this response and closes a reference cycle the compiler gives up on.
-    const data: CensusSearchResponse = await post<CensusSearchResponse>(
-      token,
-      CENSUS_SEARCH_QUERY,
-      { q, first: CENSUS_PAGE_SIZE, after },
-      // Same connection arithmetic as the full page — one outer connection plus
-      // the nested reviews — so the same declared cost.
-      { name: "census-search", cost: censusCost(CENSUS_PAGE_SIZE) },
-      signal,
+    const thinned: { page: CensusSearchResponse; first: number } = await thinning(
+      size,
+      (first) =>
+        post<CensusSearchResponse>(
+          token,
+          CENSUS_SEARCH_QUERY,
+          { q, first, after },
+          // Same connection arithmetic as the full page — one outer connection
+          // plus the nested reviews — so the same declared cost.
+          { name: "census-search", cost: censusCost(first) },
+          signal,
+        ),
     );
+    size = thinned.first;
+    const data = thinned.page;
     // Checked on the first page, before any of it is believed: past the cap the
     // tail is unreachable, and a merged prefix would look like a complete delta.
     if (page === 0 && data.search.issueCount > SEARCH_CAP) return null;
@@ -536,6 +634,9 @@ async function fullCensus(
   const { owner, name } = splitRepo(repo);
   let after: string | null = null;
 
+  // Held across pages, as in the search walk above.
+  let size = CENSUS_PAGE_SIZE;
+
   for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
     // Checked between pages, not only inside `fetch`: the largest repo is 34
     // requests, and a Ctrl-C must not wait for the rest of them.
@@ -543,13 +644,17 @@ async function fullCensus(
 
     // Annotated for the same reason as the scan walk above: `after` closes a
     // reference cycle the compiler will not resolve on its own.
-    const data: CensusResponse = await post<CensusResponse>(
-      token,
-      CENSUS_QUERY,
-      { owner, name, first: CENSUS_PAGE_SIZE, after },
-      { name: "census", cost: censusCost(CENSUS_PAGE_SIZE) },
-      signal,
+    const thinned: { page: CensusResponse; first: number } = await thinning(size, (first) =>
+      post<CensusResponse>(
+        token,
+        CENSUS_QUERY,
+        { owner, name, first, after },
+        { name: "census", cost: censusCost(first) },
+        signal,
+      ),
     );
+    size = thinned.first;
+    const data = thinned.page;
     const connection = data.repository?.pullRequests;
     if (!connection) {
       throw new GitHubError(

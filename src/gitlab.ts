@@ -49,6 +49,7 @@ import {
   type ReviewAct,
 } from "./census";
 import type { ProviderClient, ProviderScan } from "./providers";
+import { classify, ForgeError, retryDelay, sleep } from "./throttle";
 import {
   captureBody,
   captureSignals,
@@ -134,7 +135,8 @@ query Scan($paths: [String!], $first: Int!) {
   }
 }`;
 
-export class GitLabError extends Error {}
+/** A GitLab failure, with what kind of failure it was. `broken` unless classified. */
+export class GitLabError extends ForgeError {}
 
 export function toChecksFromPipeline(status: string | null | undefined): Checks {
   switch (status) {
@@ -368,16 +370,19 @@ interface ScanData {
 }
 
 /**
- * The single HTTP path to GitLab. The scan and the census share it so status,
- * non-JSON body and GraphQL `errors` are handled once — and so neither drifts
- * onto `glab api graphql`, which cannot send list variables at all and hijacks
- * any document mentioning `__type` or `__schema`.
+ * One HTTP round trip to GitLab, recorded and classified whatever happens.
+ *
+ * Kept as the single path for the same reason the GitHub one is: status, non-JSON
+ * body and GraphQL `errors` are handled once, and neither drifts onto
+ * `glab api graphql`, which cannot send list variables at all and hijacks any
+ * document mentioning `__type` or `__schema`.
  */
-async function graphql<T>(
+async function attemptGraphql<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
   shape: string,
+  attempt: number,
   signal?: AbortSignal,
 ): Promise<T> {
   const at = new Date().toISOString();
@@ -386,7 +391,7 @@ async function graphql<T>(
   // a complexity rejection costs what a full page costs — so there is no
   // declared point cost to record. That asymmetry with GitHub is measured, and
   // it is why `cost` is nullable rather than zero.
-  const common = { provider: "gitlab", query: shape, cost: null, at } as const;
+  const common = { provider: "gitlab", query: shape, cost: null, at, attempt } as const;
 
   let response: Response;
   try {
@@ -401,32 +406,49 @@ async function graphql<T>(
       signal,
     });
   } catch (error) {
+    const cancelled = signal?.aborted === true;
+    const detail = sanitize(error instanceof Error ? error.message : String(error));
+    const failure = cancelled ? "cancelled" : "transient";
     recordTraffic({
       ...common,
       ms: Math.round(performance.now() - started),
       status: null,
-      detail: sanitize(error instanceof Error ? error.message : String(error)),
+      failure,
+      detail,
       body: null,
       signals: NO_SIGNALS,
     });
-    throw error;
+    if (cancelled) throw error;
+    throw new GitLabError(detail, failure, retryDelay(failure, attempt, NO_SIGNALS));
   }
 
   const body = await response.text();
+  const signals = captureSignals(response.headers);
   const observed = {
     ...common,
     ms: Math.round(performance.now() - started),
     status: response.status,
-    signals: captureSignals(response.headers),
+    signals,
   };
   /**
-   * Records the failure, then fails as this path always has. Redacted once, so
-   * the stored row and the thrown message cannot disagree about the secret.
+   * Records the failure, then fails. Redacted once, so the stored row and the
+   * thrown message cannot disagree about the secret.
    */
-  const refuse = (message: string): never => {
+  const refuse = (
+    message: string,
+    errors?: Array<{ message?: string; code?: string }>,
+    hasData?: boolean,
+  ): never => {
+    const failure = classify({
+      provider: "gitlab",
+      status: response.status,
+      signals,
+      errors,
+      hasData,
+    });
     const detail = redact(message, token);
-    recordTraffic({ ...observed, detail, body: captureBody(body, token) });
-    throw new GitLabError(detail);
+    recordTraffic({ ...observed, failure, detail, body: captureBody(body, token) });
+    throw new GitLabError(detail, failure, retryDelay(failure, attempt, signals));
   };
 
   if (!response.ok) {
@@ -449,11 +471,45 @@ async function graphql<T>(
     // sanitise the text when there is no code, because a server-supplied message
     // reaches the terminal.
     const detail = first?.extensions?.code ?? sanitize(first?.message ?? "unknown");
-    return refuse(`GitLab reported ${parsed.errors.length} error(s): ${detail}`);
+    return refuse(
+      `GitLab reported ${parsed.errors.length} error(s): ${detail}`,
+      parsed.errors.map((e) => ({ message: e.message, code: e.extensions?.code })),
+      // The discriminator, measured: no `data` key at all is a complexity
+      // rejection at ~34ms; partial data is a server-side timeout at ~30s.
+      parsed.data !== undefined && parsed.data !== null,
+    );
   }
   if (!parsed.data) return refuse("GitLab returned no data");
-  recordTraffic({ ...observed, detail: null, body: null });
+  recordTraffic({ ...observed, failure: null, detail: null, body: null });
   return parsed.data as T;
+}
+
+/**
+ * The single HTTP path to GitLab, with the only retries prq performs against it.
+ *
+ * The policy is shared with GitHub and the prices are not: GitLab bills a flat
+ * request whatever the outcome, so there is no point budget to exhaust — only the
+ * attempt ceiling. And a `denied` here is worse than useless: a dead token's 401
+ * is metered against the 500/min unauthenticated per-IP bucket shared with
+ * `glab`, `gh` and anything else on this machine, so retrying one spends
+ * somebody else's budget to learn what prq already knows.
+ */
+async function graphql<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>,
+  shape: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await attemptGraphql<T>(token, query, variables, shape, attempt, signal);
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
+      if (!(error instanceof GitLabError) || error.waitMs === null) throw error;
+      await sleep(error.waitMs, signal);
+    }
+  }
 }
 
 const HOST = "gitlab.com";

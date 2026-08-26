@@ -22,7 +22,7 @@ import {
   viewersOf,
 } from "./engine";
 import { resolveStorePath, Store, storePath } from "./store";
-import { observeTraffic } from "./traffic";
+import { observeTraffic, type TrafficSink } from "./traffic";
 import { openTracking } from "./tracking";
 import { runApp } from "./tui";
 
@@ -246,6 +246,29 @@ async function waitForPort(port: number, server: Bun.Subprocess): Promise<boolea
   return false;
 }
 
+/**
+ * The request log, plus a line on stderr for anything that went wrong.
+ *
+ * A retry is a pause, and a silent pause is indistinguishable from a hang
+ * (wayfinder ticket 0030). This is where a throttle stops being invisible: every
+ * failed attempt says which class it was and what the response asked for, as it
+ * happens, rather than after the command has finished deciding what to do.
+ */
+function loud(store: Store): TrafficSink {
+  return {
+    recordRequest(request) {
+      store.recordRequest(request);
+      if (request.failure === null) return;
+      const after = request.signals.retryAfter;
+      process.stderr.write(
+        `  ${request.provider} ${request.query}: ${request.failure}` +
+          ` (attempt ${request.attempt}${after === null ? "" : `, retry-after ${after}`})` +
+          ` — ${request.detail ?? "no detail"}\n`,
+      );
+    },
+  };
+}
+
 /** Exits non-zero without printing again — the message is already out. */
 class SilentFailure extends Error {}
 
@@ -293,7 +316,10 @@ async function main(): Promise<void> {
   // successes included. The census is the one that matters: it is minutes long,
   // and a throttle inside it used to leave nothing but an overwritten
   // `census_run` row (wayfinder ticket 0027).
-  observeTraffic(store);
+  //
+  // `sync` and `census` get the talkative sink; the dashboard does not, because
+  // stderr lands on top of a painted screen.
+  observeTraffic(command === "sync" || command === "census" ? loud(store) : store);
 
   // Seeds a fresh database from the config once, then reads the store for good.
   const tracking = openTracking(store, config, new Date());

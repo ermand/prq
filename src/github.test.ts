@@ -129,11 +129,58 @@ describe("failure handling", () => {
   });
 
   test("one filter failing still returns the other half, marked incomplete", async () => {
+    // A 401 rather than a 502: since ticket 0030 a 502 means "ask for less" and
+    // the walk halves its page and succeeds, which is the point of that class.
+    // A dead credential is the failure that stays failed.
     let call = 0;
-    stubFetch(() => (call++ === 0 ? new Response("<html>", { status: 502 }) : { nodes: 3 }));
+    stubFetch(() =>
+      call++ === 0
+        ? new Response(JSON.stringify({ message: "Bad credentials" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          })
+        : { nodes: 3 },
+    );
     const result = await scan(["o/r"], "token");
     expect(result.prs).toHaveLength(3);
     expect(result.failures).toHaveLength(1);
+  });
+
+  test("a 502 is answered with a smaller page, not a failure", async () => {
+    // Measured in ticket 0023: the identical query 502'd four times 60s apart,
+    // and `first: 100 → 25` returned 200 in 5.88s. So the class asks for less.
+    // Driven through the census walk because it is sequential — the scan runs its
+    // two filters in parallel and their page sizes interleave.
+    const sizes: unknown[] = [];
+    let call = 0;
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      const sent = JSON.parse(init.body) as { variables: { first?: number } };
+      sizes.push(sent.variables.first);
+      if (call++ < 2) return new Response("<html>502</html>", { status: 502 });
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            repository: {
+              pullRequests: {
+                totalCount: 1,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [censusNode({ number: 1 })],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "token", null);
+
+    expect(census.failed).toBeNull();
+    expect(census.prs).toHaveLength(1);
+    // 100, halved to 50, halved to 25 — and never below it, because below 25 the
+    // page is not what is too big.
+    expect(sizes).toEqual([100, 50, 25]);
   });
 
   test("control characters in a server error message are stripped", async () => {
@@ -785,7 +832,10 @@ describe("the request log", () => {
     expect(seen.every((request) => request.cost === 2)).toBe(true);
   });
 
-  test("a request that never got a response is still a row", async () => {
+  test("a request that never got a response is retried, and every attempt is a row", async () => {
+    // A reset connection is the one shape where trying again is the whole answer,
+    // so this is also where the attempt counter earns its column: three rows for
+    // one logical request, numbered.
     const seen = watchTraffic();
     globalThis.fetch = (async () => {
       throw new TypeError("Unable to connect");
@@ -794,7 +844,8 @@ describe("the request log", () => {
     const census = await readRepoCensus("o/r", "token", null);
 
     expect(census.failed).toInclude("Unable to connect");
-    expect(seen).toHaveLength(1);
+    expect(seen.map((request) => request.attempt)).toEqual([1, 2, 3]);
+    expect(seen.every((request) => request.failure === "transient")).toBe(true);
     expect(seen[0]?.status).toBeNull();
     expect(seen[0]?.detail).toInclude("Unable to connect");
     expect(seen[0]?.signals.headers).toEqual({});

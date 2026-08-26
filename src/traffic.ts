@@ -82,6 +82,8 @@ export interface ForgeRequest {
   query: string;
   at: string;
   ms: number;
+  /** 1-based. Above 1 means something was retried, which is worth knowing. */
+  attempt: number;
   /** Null when there was no HTTP response at all: DNS, reset, abort. */
   status: number | null;
   /**
@@ -91,6 +93,12 @@ export interface ForgeRequest {
    * value is the only way that spend is ever visible.
    */
   cost: number | null;
+  /**
+   * Which kind of failure this was, or null on success. Classified by
+   * `src/throttle.ts`; stored as the plain string so the log stays readable by
+   * anything holding the file, including sqlite3.
+   */
+  failure: string | null;
   /** The failure, sanitised and token-free. Null on success. */
   detail: string | null;
   /** First bytes of a failing body. Null on success — that body is the payload. */

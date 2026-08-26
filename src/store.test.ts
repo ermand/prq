@@ -502,10 +502,10 @@ describe("migration", () => {
     // @ts-expect-error — reading the private handle to assert the pragma.
     expect(store.db.query("PRAGMA user_version").get().user_version).toBe(SCHEMA_VERSION);
     // Pinned so a schema bump has to come back here and say what it did to a v4
-    // file. v5 added the activity marks; v6 added forge_request, a new table;
-    // v7 added two nullable columns to census_run. Every row below survives all
-    // three untouched.
-    expect(SCHEMA_VERSION).toBe(7);
+    // file. v5 added the activity marks; v6 added forge_request; v7 added two
+    // nullable columns to census_run; v8 added two more to forge_request. Every
+    // row below survives all four untouched.
+    expect(SCHEMA_VERSION).toBe(8);
 
     // Nothing stored changed shape, so the baseline is still diffable.
     const state = store.read("github");
@@ -1832,6 +1832,8 @@ describe("the forge request log", () => {
     ms: 7220,
     status: 200,
     cost: 1,
+    attempt: 1,
+    failure: null,
     detail: null,
     body: null,
     signals: { ...NO_SIGNALS, remaining: 4998 },
