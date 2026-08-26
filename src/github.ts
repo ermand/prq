@@ -139,6 +139,17 @@ async function attemptPost<T>(
   attempt: number,
   signal?: AbortSignal,
 ): Promise<T> {
+  // The choke point, and it is here rather than in the queue: nothing — queued or
+  // interactive — can spend more than half of a provider's minute (`src/pace.ts`).
+  //
+  // Before the clock starts, and that ordering is load-bearing rather than tidy.
+  // Timing from before the wait folds the wait into `ms`, and `ms` is what the
+  // pacer reads: prq's own waiting would count as time spent on the forge, each
+  // wait inflating the next. Measured on a 3-project census, where a 36s row was
+  // mostly a pacing wait and the log read as 99% duty cycle when the real figure
+  // was under half.
+  await pace("github", signal);
+
   const at = new Date().toISOString();
   const started = performance.now();
   const common = {
@@ -151,10 +162,6 @@ async function attemptPost<T>(
 
   let response: Response;
   try {
-    // The choke point, and it is here rather than in the queue: nothing — queued
-    // or interactive — can spend more than half of a provider's minute
-    // (`src/pace.ts`).
-    await pace("github", signal);
     response = await fetch(ENDPOINT, {
       method: "POST",
       headers: {

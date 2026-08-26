@@ -17,6 +17,27 @@ going through the queue. It ends on a measured before/after — requests, points
 and wall time for a full and an incremental census, and a throttle **survived**
 rather than reported.
 
+**Reached 2026-08-26**, with two of its own clauses corrected by the work — which
+is what carrying execution into a map is for:
+
+- **The queue does not own every request; the *pacer* does.** A choke point that
+  everything has to be routed through is a choke point features can forget to
+  use. `src/pace.ts` sits inside the two HTTP paths instead, so a queued census,
+  an interactive sync and anything added later are all held to half a provider's
+  minute whether or not they were queued. The queue kept the narrower job it is
+  good at: work nobody is watching.
+- **There is no checkpoint, and no daemon.** A work item is one project's read,
+  so the resume point is the watermark that already exists — no opaque cursor is
+  ever persisted — and a short-lived `prq drain` that claims what it can and exits
+  does everything a resident process would have, without a lifecycle, a lock or a
+  laptop-sleep story.
+- **A throttle was not survived, because none arrived and none was
+  manufactured.** Forcing one would have meant burning a rate-limit bucket shared
+  with every other tool on the machine — the exact behaviour this map exists to
+  prevent. What is on the record instead: two failure classes handled live, all
+  seven measured shapes classified under test, and a duty cycle whose whole
+  purpose is that the throttle does not happen.
+
 This is a second map beside
 [Build-ready spec for a read-only PR review TUI](./map.md), not a widening of
 it. That map's destination is the board and its spec; this one's is the traffic
@@ -243,6 +264,25 @@ Notes.
   which is the only cleanup that exists. A `denied` credential at 04:00 costs one
   request per project and drops the job. **The board is still never synced in the
   background**, enforced by there being exactly one job kind.
+- [A throttle survived and an incremental census measured](./tickets/0033-verify-the-fetch-layer.md)
+  — **the destination, measured on the driver's real 34 projects.** Cold, with
+  watermarks cleared: 44 requests, 42 points, **124.8s of forge time in 3m39s**.
+  Incremental immediately after: 34 requests, 32 points, **19.9s in 25.1s**, four
+  pull requests re-read, and the row totals identical at 2486 and 3671. Forge time
+  6.3× down, wall 8.7× down, **points barely moved (42 → 32) — which is 0023's
+  finding landing: points were never the constraint.** The cold run is *slower*
+  than the old 2m21s baseline on purpose: that run spent ~140s of forge time in
+  141s of wall, ~99% of the invisible allowance, and this one spends 57%. A census
+  killed with SIGTERM after 50s resumed on 23 further requests instead of 44 and
+  ended on the same row counts, with one job correctly parked behind its stale
+  claim. Reads during the largest write saw the previous census whole, never an
+  empty one. **No real throttle arrived and none was manufactured** — forcing one
+  would have burned a shared per-IP bucket, which is the behaviour this map
+  exists to stop; `denied` and `transient` are on the record live, and the rest by
+  test against the measured shapes. **The measurement falsified one thing**: the
+  clock started before the pacing wait, so `ms` counted prq's own waiting as forge
+  time and the pacer read it back as spend — fixed, and every `ms`-derived number
+  on this map was taken afterwards.
 
 ## Not yet specified
 

@@ -386,6 +386,14 @@ async function attemptGraphql<T>(
   attempt: number,
   signal?: AbortSignal,
 ): Promise<T> {
+  // The same choke point the GitHub path uses, and before the clock starts for the
+  // same reason: `ms` is the pacer's input, so timing from before the wait would
+  // make prq's own waiting count as time spent on the forge. GitLab's ceiling is
+  // requests per minute rather than response time, and it is shared per IP with
+  // every other tool on the machine, so a duty cycle is the conservative reading
+  // either way.
+  await pace("gitlab", signal);
+
   const at = new Date().toISOString();
   const started = performance.now();
   // GitLab charges a flat one request per HTTP request whatever the outcome —
@@ -396,11 +404,6 @@ async function attemptGraphql<T>(
 
   let response: Response;
   try {
-    // The same choke point the GitHub path uses. GitLab's ceiling is requests
-    // per minute rather than response time, and it is shared per IP with every
-    // other tool on the machine, so a duty cycle is the conservative reading
-    // either way.
-    await pace("gitlab", signal);
     response = await fetch(ENDPOINT, {
       method: "POST",
       headers: {
