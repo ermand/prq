@@ -26,7 +26,7 @@ import type { Change } from "../../../src/changes";
 import type { PullRequest } from "../../../src/domain";
 import { ChangeSentences } from "./change";
 import { OpenOnForge, RowIdentity, RowMeta } from "./row";
-import { TABLE_ROW } from "./system";
+import { PR_ROW_BODY } from "./system";
 
 export function PulseSummary({
   prs,
@@ -144,7 +144,7 @@ function PulseRow({
         })}
         resetScroll={false}
         aria-current={selected ? "true" : undefined}
-        className={`${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 pl-3 lg:flex-nowrap ${
+        className={`${PR_ROW_BODY} ${
           selected ? "hover:bg-accent/15" : "hover:bg-surface"
         }`}
       >

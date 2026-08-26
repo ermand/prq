@@ -42,6 +42,16 @@ export const TABLE_ROW_HOVER = "hover:bg-surface";
 /** Dense rows inside a detail section; distinct from the primary 40px lists. */
 export const SUBTABLE_ROW = "min-h-8";
 
+/**
+ * The clickable body of a pull-request row, shared by the board list and the
+ * pulse panel — the last string those two still held a copy of each.
+ *
+ * The padding is symmetric because the trailing column is text: measured at
+ * 1568px, the author's glyphs ended at x=1364 and the forge column's divider
+ * began at x=1364, so a login sat against the border with nothing between them.
+ */
+export const PR_ROW_BODY = `${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 px-3 lg:flex-nowrap`;
+
 /** Search/select/primary actions in page toolbars. */
 export const TOOLBAR_CONTROL =
   "h-8 rounded-md border border-border bg-canvas px-3 font-sans text-chip leading-none text-fg transition-colors placeholder:text-fg-subtle hover:border-fg-muted focus:border-accent";

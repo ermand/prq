@@ -18,7 +18,7 @@
  * anchor, which is invalid HTML, so they sit side by side inside the row.
  */
 
-import { TABLE_ROW } from "./system";
+import { PR_ROW_BODY } from "./system";
 import { Link } from "@tanstack/react-router";
 import type { Change } from "../../../src/changes";
 import { ChangeMarks } from "./change";
@@ -88,7 +88,7 @@ export function Row({
         })}
         resetScroll={false}
         aria-current={selected ? "true" : undefined}
-        className={`${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 pl-3 lg:flex-nowrap ${
+        className={`${PR_ROW_BODY} ${
           selected ? "hover:bg-accent/15" : "hover:bg-surface"
         }`}
       >
