@@ -18,19 +18,23 @@ import {
 import {
   MAX_PAGES as CENSUS_MAX_PAGES,
   PAGE_SIZE as CENSUS_PAGE_SIZE,
+  SEARCH_CAP,
   toCount,
   toLogin,
   toPrState,
   toReviewAct,
   toTime,
+  WATERMARK_MARGIN_MS,
   type CensusClient,
   type CensusPr,
   type CensusReview,
   type RepoCensus,
 } from "./census";
 import {
+  buildCensusSearch,
   buildSearchQuery,
   CENSUS_QUERY,
+  CENSUS_SEARCH_QUERY,
   censusCost,
   isValidRepo,
   scanCost,
@@ -372,6 +376,16 @@ interface CensusResponse {
   } | null;
 }
 
+interface CensusSearchResponse {
+  rateLimit: { cost: number; remaining: number } | null;
+  search: {
+    /** Total matches, which is how the 1000-result cap is detected up front. */
+    issueCount: number;
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    nodes?: Array<RawCensusPr | Record<string, never> | null> | null;
+  };
+}
+
 function toCensusPr(repo: string, node: RawCensusPr): CensusPr {
   const state = toPrState(node.state);
   return {
@@ -419,8 +433,12 @@ function collectReviews(repo: string, number: number, node: RawCensusPr): Census
 
 /**
  * A refusal, which is a contract and not merely an early return: no rows, no
- * reviews, `truncated` false, and a message that has crossed the trust boundary
- * — server error text ends up in the terminal like any other remote string.
+ * reviews, `truncated` false, nothing trusted, and a message that has crossed
+ * the trust boundary — server error text ends up in the terminal like any other
+ * remote string.
+ *
+ * `scope: "full"` on a refusal is not a claim about coverage: there are no rows
+ * to merge or replace, and `writeCensus` stops at `failed` before it reads it.
  */
 function refused(repo: string, failed: string): RepoCensus {
   return {
@@ -428,6 +446,8 @@ function refused(repo: string, failed: string): RepoCensus {
     repo,
     prs: [],
     reviews: [],
+    scope: "full",
+    through: null,
     reviewPrecision: "exact",
     failed: sanitize(failed),
     truncated: false,
@@ -435,13 +455,141 @@ function refused(repo: string, failed: string): RepoCensus {
 }
 
 /**
- * Walks one repository. `since` is a watermark, not a filter: pages arrive
- * newest-updated first, so the first row that predates it ends the walk and is
- * itself dropped — the caller already holds it and everything behind it.
+ * The instant a walk that began at `startedAt` may be trusted through.
+ *
+ * Taken from the *start* of the walk rather than its end, because a pull request
+ * updated while a two-minute walk was in flight may already have been paged
+ * past. Less `WATERMARK_MARGIN_MS` again, for the review-burst lag ticket 0024
+ * measured.
+ */
+function trustedThrough(startedAt: number): string {
+  return new Date(startedAt - WATERMARK_MARGIN_MS).toISOString();
+}
+
+/**
+ * Everything in one project that moved since `floor`, in as few requests as the
+ * result set allows.
+ *
+ * One `search` at cost 1 against 27 points for the full walk, measured. Returns
+ * null — rather than throwing or returning a prefix — when the project moved
+ * more than `search` will page through, because that is not a failure: it is a
+ * project this walk cannot read, and the caller's answer is to walk it whole.
+ */
+async function searchCensus(
+  repo: string,
+  token: string,
+  floor: string,
+  signal?: AbortSignal,
+): Promise<{ prs: CensusPr[]; reviews: CensusReview[] } | null> {
+  const prs: CensusPr[] = [];
+  const reviews: CensusReview[] = [];
+  const q = buildCensusSearch(repo, floor);
+  let after: string | null = null;
+
+  for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
+    signal?.throwIfAborted();
+
+    // Annotated for the same reason the walks below are: `after` is reassigned
+    // from this response and closes a reference cycle the compiler gives up on.
+    const data: CensusSearchResponse = await post<CensusSearchResponse>(
+      token,
+      CENSUS_SEARCH_QUERY,
+      { q, first: CENSUS_PAGE_SIZE, after },
+      // Same connection arithmetic as the full page — one outer connection plus
+      // the nested reviews — so the same declared cost.
+      { name: "census-search", cost: censusCost(CENSUS_PAGE_SIZE) },
+      signal,
+    );
+    // Checked on the first page, before any of it is believed: past the cap the
+    // tail is unreachable, and a merged prefix would look like a complete delta.
+    if (page === 0 && data.search.issueCount > SEARCH_CAP) return null;
+
+    for (const node of data.search.nodes ?? []) {
+      // Search returns a union; a non-PullRequest node arrives as an empty
+      // object, and `is:pr` means there should not be one.
+      if (!node || !("number" in node)) continue;
+      const pr = toCensusPr(repo, node);
+      prs.push(pr);
+      reviews.push(...collectReviews(repo, pr.number, node));
+    }
+
+    const { hasNextPage, endCursor } = data.search.pageInfo;
+    if (!hasNextPage || !endCursor) return { prs, reviews };
+    after = endCursor;
+  }
+  // Unreachable while SEARCH_CAP is below CENSUS_MAX_PAGES pages, and a walk
+  // that gets here has no business claiming it read the whole delta.
+  return null;
+}
+
+/**
+ * Walks one repository whole: every pull request, every state, newest updated
+ * first, until the connection or the paging ceiling ends it.
+ */
+async function fullCensus(
+  repo: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<{ prs: CensusPr[]; reviews: CensusReview[]; truncated: boolean }> {
+  const prs: CensusPr[] = [];
+  const reviews: CensusReview[] = [];
+  const { owner, name } = splitRepo(repo);
+  let after: string | null = null;
+
+  for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
+    // Checked between pages, not only inside `fetch`: the largest repo is 34
+    // requests, and a Ctrl-C must not wait for the rest of them.
+    signal?.throwIfAborted();
+
+    // Annotated for the same reason as the scan walk above: `after` closes a
+    // reference cycle the compiler will not resolve on its own.
+    const data: CensusResponse = await post<CensusResponse>(
+      token,
+      CENSUS_QUERY,
+      { owner, name, first: CENSUS_PAGE_SIZE, after },
+      { name: "census", cost: censusCost(CENSUS_PAGE_SIZE) },
+      signal,
+    );
+    const connection = data.repository?.pullRequests;
+    if (!connection) {
+      throw new GitHubError(
+        `GitHub returned no repository — ${repo} is private, renamed or gone`,
+      );
+    }
+
+    for (const node of connection.nodes ?? []) {
+      if (!node) continue;
+      const pr = toCensusPr(repo, node);
+      prs.push(pr);
+      reviews.push(...collectReviews(repo, pr.number, node));
+    }
+
+    const { hasNextPage, endCursor } = connection.pageInfo;
+    // A null cursor with hasNextPage set would send `after` back to null and
+    // re-fetch page one forever. Treat a missing cursor as the end.
+    if (!hasNextPage || !endCursor) break;
+    if (page === CENSUS_MAX_PAGES - 1) {
+      // Say so rather than returning a prefix dressed as a whole history.
+      return { prs, reviews, truncated: true };
+    }
+    after = endCursor;
+  }
+  return { prs, reviews, truncated: false };
+}
+
+/**
+ * Reads one repository, incrementally when it can and wholly when it must.
+ *
+ * With a watermark this is **one request at cost 1** for a project that moved
+ * less than a page — against ~34 requests and 27 points for the walk it
+ * replaces, measured. Two things make it sound rather than merely cheap: the
+ * result is marked `incremental`, so the store merges instead of replacing and
+ * cannot delete the history the search never asked for; and a project that moved
+ * past `SEARCH_CAP` falls back to the full walk instead of returning a prefix.
  *
  * Rows are discarded on failure rather than returned as a partial census. A
  * prefix that looks whole is the one outcome that would poison the store, since
- * `writeCensus` replaces a repo's history wholesale.
+ * a `full` census replaces a repo's history wholesale.
  */
 export async function readRepoCensus(
   repo: string,
@@ -449,76 +597,43 @@ export async function readRepoCensus(
   since: string | null,
   signal?: AbortSignal,
 ): Promise<RepoCensus> {
-  const prs: CensusPr[] = [];
-  const reviews: CensusReview[] = [];
-  let truncated = false;
-
+  const startedAt = Date.now();
   try {
-    const { owner, name } = splitRepo(repo);
-    // Canonicalised for the same reason `canonicalTime` exists: the comparison
-    // below is a string comparison, and an offset-bearing watermark would sort
-    // by its digits rather than its instant.
-    const floor = since === null ? null : canonicalTime(since);
-    let after: string | null = null;
-
-    for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
-      // Checked between pages, not only inside `fetch`: the largest repo is 34
-      // requests, and a Ctrl-C must not wait for the rest of them.
-      signal?.throwIfAborted();
-
-      // Annotated for the same reason as the scan walk above: `after` closes a
-      // reference cycle the compiler will not resolve on its own.
-      const data: CensusResponse = await post<CensusResponse>(
-        token,
-        CENSUS_QUERY,
-        { owner, name, first: CENSUS_PAGE_SIZE, after },
-        { name: "census", cost: censusCost(CENSUS_PAGE_SIZE) },
-        signal,
-      );
-      const connection = data.repository?.pullRequests;
-      if (!connection) {
-        throw new GitHubError(
-          `GitHub returned no repository — ${repo} is private, renamed or gone`,
-        );
-      }
-
-      let reachedFloor = false;
-      for (const node of connection.nodes ?? []) {
-        if (!node) continue;
-        const pr = toCensusPr(repo, node);
-        if (floor !== null && pr.updatedAt < floor) {
-          reachedFloor = true;
-          break;
-        }
-        prs.push(pr);
-        reviews.push(...collectReviews(repo, pr.number, node));
-      }
-      if (reachedFloor) break;
-
-      const { hasNextPage, endCursor } = connection.pageInfo;
-      // A null cursor with hasNextPage set would send `after` back to null and
-      // re-fetch page one forever. Treat a missing cursor as the end.
-      if (!hasNextPage || !endCursor) break;
-      if (page === CENSUS_MAX_PAGES - 1) {
-        // Say so rather than returning a prefix dressed as a whole history.
-        truncated = true;
-        break;
-      }
-      after = endCursor;
+    // Canonicalised for the same reason `canonicalTime` exists: an offset-bearing
+    // watermark is a different instant from the one its digits suggest, and this
+    // one reaches a search qualifier.
+    const floor = since === null || since === "" ? null : canonicalTime(since);
+    const delta = floor === null ? null : await searchCensus(repo, token, floor, signal);
+    if (delta !== null) {
+      return {
+        provider: "github",
+        repo,
+        prs: delta.prs,
+        reviews: delta.reviews,
+        scope: "incremental",
+        through: trustedThrough(startedAt),
+        reviewPrecision: "exact",
+        failed: null,
+        truncated: false,
+      };
     }
+
+    const whole = await fullCensus(repo, token, signal);
+    return {
+      provider: "github",
+      repo,
+      prs: whole.prs,
+      reviews: whole.reviews,
+      scope: "full",
+      // A prefix earns no trust: the next run must not treat the gap as read.
+      through: whole.truncated ? null : trustedThrough(startedAt),
+      reviewPrecision: "exact",
+      failed: null,
+      truncated: whole.truncated,
+    };
   } catch (error) {
     return refused(repo, error instanceof Error ? error.message : String(error));
   }
-
-  return {
-    provider: "github",
-    repo,
-    prs,
-    reviews,
-    reviewPrecision: "exact",
-    failed: null,
-    truncated,
-  };
 }
 
 /** The GitHub half of the census seam. */

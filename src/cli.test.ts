@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { parseArgs } from "./cli";
 import {
   oldestSync,
+  performCensus,
   performSync,
   readAll,
   syncProvider,
@@ -318,6 +319,7 @@ describe("parseArgs", () => {
       statePath: "/tmp/a.db",
       port: undefined,
       open: true,
+      full: false,
     });
   });
 
@@ -328,7 +330,17 @@ describe("parseArgs", () => {
       statePath: "/tmp/a.db",
       port: undefined,
       open: true,
+      full: false,
     });
+  });
+
+  test("--full is off unless asked for, and never a positional", () => {
+    // A census reads incrementally by default; the whole walk is the exception
+    // you ask for, which is the opposite of how it behaved before v7.
+    expect(parseArgs(["census"]).full).toBe(false);
+    const full = parseArgs(["census", "--full"]);
+    expect(full.full).toBe(true);
+    expect(full.positional).toEqual(["census"]);
   });
 
   test("keeps every positional so a subcommand can take arguments", () => {
@@ -386,5 +398,122 @@ describe("parseArgs", () => {
   test("rejects a missing or flag-shaped path", () => {
     expect(() => parseArgs(["--state"])).toThrow(/needs a path/);
     expect(() => parseArgs(["--state", "--help"])).toThrow(/needs a path/);
+  });
+});
+
+describe("performCensus", () => {
+  /**
+   * Answers whichever census query arrives: the full walk by `repository`, the
+   * incremental read by `search`. Records the search qualifiers so a test can
+   * see which floor the run asked from.
+   */
+  function stubCensusFetch(nodes: () => unknown[]): { queries: string[]; walks: number } {
+    const seen = { queries: [] as string[], walks: 0 };
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      const sent = JSON.parse(init.body) as { variables: { q?: string } };
+      const body =
+        sent.variables.q === undefined
+          ? { repository: { pullRequests: { totalCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: nodes() } } }
+          : { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: nodes() } };
+      if (sent.variables.q === undefined) seen.walks += 1;
+      else seen.queries.push(sent.variables.q);
+      return new Response(
+        JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 4999 }, ...body } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    return seen;
+  }
+
+  const censusNode = (number: number) => ({
+    number,
+    title: "t",
+    url: "https://github.com/org/repo/pull/1",
+    state: "MERGED",
+    isDraft: false,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-02T00:00:00Z",
+    mergedAt: "2026-01-02T00:00:00Z",
+    closedAt: null,
+    additions: 1,
+    deletions: 1,
+    changedFiles: 1,
+    author: { login: "alice" },
+    mergedBy: { login: "bob" },
+    reviews: { nodes: [] },
+  });
+
+  test("the first run walks whole, the second reads from its watermark", async () => {
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    const seen = stubCensusFetch(() => [censusNode(1)]);
+
+    const first = await performCensus(store, both(repos));
+    expect(first[0]?.scope).toBe("full");
+    expect(seen.walks).toBe(1);
+    const watermark = store.censusRuns()[0]?.watermark;
+    expect(watermark).not.toBeNull();
+
+    const second = await performCensus(store, both(repos));
+    expect(second[0]?.scope).toBe("incremental");
+    // Asked from exactly the instant the first run earned, not from "now".
+    expect(seen.queries).toEqual([`repo:org/repo is:pr updated:>=${watermark}`]);
+    store.close();
+  });
+
+  test("--full ignores the watermark and walks again", async () => {
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    const seen = stubCensusFetch(() => [censusNode(1)]);
+
+    await performCensus(store, both(repos));
+    const again = await performCensus(store, both(repos), { full: true });
+
+    expect(again[0]?.scope).toBe("full");
+    expect(seen.queries).toEqual([]);
+    expect(seen.walks).toBe(2);
+    store.close();
+  });
+
+  test("a failed project keeps its watermark, so the next run is still incremental", async () => {
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    stubCensusFetch(() => [censusNode(1)]);
+    await performCensus(store, both(repos));
+    const earned = store.censusRuns()[0]?.watermark;
+
+    globalThis.fetch = (async () =>
+      new Response("<html>502</html>", { status: 502 })) as unknown as typeof fetch;
+    const failed = await performCensus(store, both(repos));
+    expect(failed[0]?.failed).toInclude("execution budget");
+
+    // The row it already had survives, and so does the floor: a throttle must
+    // not cost a project its incremental reads for ever.
+    expect(store.censusPrs()).toHaveLength(1);
+    expect(store.censusRuns()[0]?.watermark).toBe(earned!);
+    store.close();
+  });
+
+  test("the roster is rebuilt once per run, not once per project", async () => {
+    // It is a full-corpus rescan: paying it per project was ~60ms of the
+    // census's 92ms of write-lock time, and an incremental run writing a
+    // five-row delta would still have paid all of it.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    stubCensusFetch(() => [censusNode(1)]);
+    let rebuilds = 0;
+    const rebuild = store.recomputeContributors.bind(store);
+    store.recomputeContributors = () => {
+      rebuilds += 1;
+      rebuild();
+    };
+
+    const runs = await performCensus(store, both(["org/a", "org/b"]));
+
+    expect(runs).toHaveLength(2);
+    expect(rebuilds).toBe(1);
+    // And it did run: the pages read `contributor`, never `census_pr`.
+    expect(store.contributors().map((c) => c.username)).toEqual(["alice"]);
+    store.close();
   });
 });

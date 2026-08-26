@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MAX_PAGES } from "./census";
+import { MAX_PAGES, WATERMARK_MARGIN_MS } from "./census";
 import { githubCensus, readRepoCensus, scan } from "./github";
 import { observeTraffic, type ForgeRequest } from "./traffic";
 
@@ -298,40 +298,145 @@ describe("census paging", () => {
   });
 });
 
-describe("census watermark", () => {
-  test("the first row older than `since` ends the walk and is dropped", async () => {
-    const calls = stubCensus(() => ({
-      nodes: [
-        censusNode({ number: 9, updatedAt: "2026-05-02T00:00:00Z" }),
-        censusNode({ number: 8, updatedAt: "2026-05-01T00:00:00Z" }),
-        censusNode({ number: 7, updatedAt: "2026-03-01T00:00:00Z" }),
-        censusNode({ number: 6, updatedAt: "2026-02-01T00:00:00Z" }),
-      ],
-      hasNextPage: true,
-      endCursor: "c",
+/** The incremental read: one `search`, the same node shape, paged the same way. */
+function stubSearch(page: (call: number) => SearchCensusSpec | Response): () => string[] {
+  const queries: string[] = [];
+  let calls = 0;
+  globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+    const sent = JSON.parse(init.body) as { variables: { q?: string } };
+    if (sent.variables.q !== undefined) queries.push(sent.variables.q);
+    const spec = page(calls++);
+    if (spec instanceof Response) return spec;
+    const {
+      nodes = [censusNode()],
+      issueCount = nodes.length,
+      hasNextPage = false,
+      endCursor = "cursor",
+    } = spec;
+    return new Response(
+      JSON.stringify({
+        data: {
+          rateLimit: { cost: 1, remaining: 4999 },
+          search: { issueCount, pageInfo: { hasNextPage, endCursor }, nodes },
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as unknown as typeof fetch;
+  return () => queries;
+}
+
+interface SearchCensusSpec {
+  nodes?: unknown[];
+  issueCount?: number;
+  hasNextPage?: boolean;
+  endCursor?: string | null;
+}
+
+describe("the incremental census", () => {
+  test("a watermark becomes one search, not a walk", async () => {
+    // Measured live: 170 pull requests with 228 review acts at cost 1, against
+    // 27 points for the walk of the same project.
+    const queries = stubSearch(() => ({
+      nodes: [censusNode({ number: 9 }), censusNode({ number: 8 })],
+    }));
+
+    const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
+
+    expect(queries()).toEqual(["repo:o/r is:pr updated:>=2026-04-01T00:00:00.000Z"]);
+    expect(census.prs.map((pr) => pr.number)).toEqual([9, 8]);
+    // The store must merge this, never replace: the search was never asked
+    // about the pull requests that did not move.
+    expect(census.scope).toBe("incremental");
+    expect(census.failed).toBeNull();
+  });
+
+  test("an offset-bearing watermark reaches the qualifier as its instant", async () => {
+    // 02:00+02:00 is midnight UTC. Sent verbatim it would ask for two hours of
+    // the wrong day, and it is interpolated into a search query, so it is
+    // canonicalised before it goes anywhere near one.
+    const queries = stubSearch(() => ({}));
+    await readRepoCensus("o/r", "token", "2026-04-01T02:00:00+02:00");
+    expect(queries()).toEqual(["repo:o/r is:pr updated:>=2026-04-01T00:00:00.000Z"]);
+  });
+
+  test("the trusted-through instant sits behind the walk's start", async () => {
+    // Two margins in one value: the walk's own duration, and the six seconds of
+    // review-burst lag measured in ticket 0024.
+    stubSearch(() => ({}));
+    const before = Date.now();
+    const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
+    const through = new Date(census.through!).getTime();
+    expect(before - through).toBeGreaterThanOrEqual(WATERMARK_MARGIN_MS);
+    expect(before - through).toBeLessThan(WATERMARK_MARGIN_MS + 60_000);
+  });
+
+  test("pages the search until the cursor stops", async () => {
+    stubSearch((call) => ({
+      nodes: [censusNode({ number: call + 1 })],
+      issueCount: 3,
+      hasNextPage: call < 2,
+      endCursor: `c${call}`,
     }));
     const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
-    expect(census.prs.map((pr) => pr.number)).toEqual([9, 8]);
-    // Stopping mid-page must also stop the walk — hasNextPage was still true.
-    expect(calls()).toBe(1);
-    expect(census.truncated).toBe(false);
+    expect(census.prs.map((pr) => pr.number)).toEqual([1, 2, 3]);
+    expect(census.scope).toBe("incremental");
   });
 
-  test("an offset-bearing watermark compares by instant, not by digits", async () => {
-    // 02:00+02:00 is midnight UTC; the row an hour before it must be dropped
-    // even though "2026-03-31..." sorts below "2026-04-01..." either way, and
-    // the row an hour after it must survive.
-    stubCensus(() => ({
-      nodes: [
-        censusNode({ number: 2, updatedAt: "2026-04-01T01:00:00Z" }),
-        censusNode({ number: 1, updatedAt: "2026-03-31T23:00:00Z" }),
-      ],
-    }));
-    const census = await readRepoCensus("o/r", "token", "2026-04-01T02:00:00+02:00");
-    expect(census.prs.map((pr) => pr.number)).toEqual([2]);
+  test("a project past the search cap is walked whole instead", async () => {
+    // `search` refuses to page past 1000 results, so above it the tail is
+    // unreachable — and a prefix merged as a delta would look complete. Detected
+    // on the first page, before any of it is believed.
+    let searched = 0;
+    let walked = 0;
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      const sent = JSON.parse(init.body) as { variables: { q?: string } };
+      if (sent.variables.q !== undefined) {
+        searched++;
+        return new Response(
+          JSON.stringify({
+            data: {
+              rateLimit: { cost: 1, remaining: 4999 },
+              search: {
+                issueCount: 1001,
+                pageInfo: { hasNextPage: true, endCursor: "c" },
+                nodes: [censusNode({ number: 1 })],
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      walked++;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            repository: {
+              pullRequests: {
+                totalCount: 2,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [censusNode({ number: 2 }), censusNode({ number: 1 })],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
+
+    expect(searched).toBe(1);
+    expect(walked).toBe(1);
+    // Full, so the store replaces — which is the only way the project ever
+    // sheds a pull request that has gone.
+    expect(census.scope).toBe("full");
+    expect(census.prs.map((pr) => pr.number)).toEqual([2, 1]);
   });
 
-  test("a null watermark walks the whole connection", async () => {
+  test("a null watermark walks the whole project and keeps every row", async () => {
+    // No `updatedAt` cut any more: the walk is either whole or it is a search.
     stubCensus(() => ({
       nodes: [
         censusNode({ number: 2, updatedAt: "2026-05-01T00:00:00Z" }),
@@ -340,6 +445,29 @@ describe("census watermark", () => {
     }));
     const census = await readRepoCensus("o/r", "token", null);
     expect(census.prs).toHaveLength(2);
+    expect(census.scope).toBe("full");
+    expect(census.through).not.toBeNull();
+  });
+
+  test("a truncated walk earns no watermark", async () => {
+    // A prefix that advanced the floor would turn its own gap into history
+    // nobody ever reads again.
+    stubCensus((call) => ({
+      nodes: [censusNode({ number: call + 1 })],
+      hasNextPage: true,
+      endCursor: `c${call}`,
+    }));
+    const census = await readRepoCensus("o/r", "token", null);
+    expect(census.truncated).toBe(true);
+    expect(census.through).toBeNull();
+  });
+
+  test("a failed read trusts nothing", async () => {
+    stubSearch(() => new Response("<html>502</html>", { status: 502 }));
+    const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
+    expect(census.failed).toInclude("execution budget");
+    expect(census.through).toBeNull();
+    expect(census.prs).toEqual([]);
   });
 });
 
@@ -530,27 +658,27 @@ describe("census mapping", () => {
     expect(census.reviewPrecision).toBe("exact");
   });
 
-  test("reviews from dropped rows do not leak past the watermark", async () => {
-    stubCensus(() => ({
+  test("an incrementally read pull request brings all of its review acts", async () => {
+    // The invariant the merging write depends on: a delta carries whole pull
+    // requests, never a slice of one. The store replaces a pull request's acts
+    // wholesale when it re-reads it, which is only idempotent if the read
+    // returns all of them.
+    stubSearch(() => ({
       nodes: [
         censusNode({
           number: 2,
-          updatedAt: "2026-05-01T00:00:00Z",
           reviews: {
-            nodes: [{ state: "APPROVED", submittedAt: "2026-05-01T00:00:00Z", author: { login: "a" } }],
-          },
-        }),
-        censusNode({
-          number: 1,
-          updatedAt: "2026-01-01T00:00:00Z",
-          reviews: {
-            nodes: [{ state: "APPROVED", submittedAt: "2026-01-01T00:00:00Z", author: { login: "b" } }],
+            nodes: [
+              { state: "COMMENTED", submittedAt: "2026-05-01T00:00:00Z", author: { login: "a" } },
+              { state: "APPROVED", submittedAt: "2026-05-01T00:00:06Z", author: { login: "b" } },
+            ],
           },
         }),
       ],
     }));
     const census = await readRepoCensus("o/r", "token", "2026-04-01T00:00:00Z");
-    expect(census.reviews.map((review) => review.reviewer)).toEqual(["a"]);
+    expect(census.reviews.map((review) => review.reviewer)).toEqual(["a", "b"]);
+    expect(census.reviews.every((review) => review.number === 2)).toBe(true);
   });
 });
 

@@ -51,6 +51,8 @@ function census(over: Partial<RepoCensus> = {}): RepoCensus {
     repo: "org/repo",
     prs: [censusPr()],
     reviews: [censusReview()],
+    scope: "full",
+    through: "2026-05-31T23:55:00.000Z",
     reviewPrecision: "exact",
     failed: null,
     truncated: false,
@@ -500,9 +502,10 @@ describe("migration", () => {
     // @ts-expect-error — reading the private handle to assert the pragma.
     expect(store.db.query("PRAGMA user_version").get().user_version).toBe(SCHEMA_VERSION);
     // Pinned so a schema bump has to come back here and say what it did to a v4
-    // file. v5 added the activity marks; v6 added `forge_request`, a new table
-    // and nothing else, so every row below still survives untouched.
-    expect(SCHEMA_VERSION).toBe(6);
+    // file. v5 added the activity marks; v6 added forge_request, a new table;
+    // v7 added two nullable columns to census_run. Every row below survives all
+    // three untouched.
+    expect(SCHEMA_VERSION).toBe(7);
 
     // Nothing stored changed shape, so the baseline is still diffable.
     const state = store.read("github");
@@ -810,6 +813,8 @@ describe("the census", () => {
         reviews: 1,
         failed: null,
         truncated: false,
+        watermark: "2026-05-31T23:55:00.000Z",
+        attemptedAt: AT,
       },
     ]);
     store.close();
@@ -885,15 +890,19 @@ describe("the census", () => {
     store.close();
   });
 
-  test("a failed census preserves stored rows and still records the run", async () => {
+  test("a failed census keeps its rows, its age and its watermark", async () => {
     // Same rule `commit` follows for a partial scan: a hole committed as truth
-    // is inherited by every later reading of the project.
+    // is inherited by every later reading of the project. Before v7 the failure
+    // also overwrote `at`, so a throttled project looked freshly censused while
+    // its rows were days old — and any watermark would have been overwritten
+    // with it, which is why they are separate columns now.
     const store = await mem();
     store.writeCensus(census(), AT);
+    store.recomputeContributors();
 
     const failedAt = new Date("2026-07-01T00:00:00.000Z");
     store.writeCensus(
-      census({ prs: [], reviews: [], failed: "401 Unauthorized", truncated: false }),
+      census({ prs: [], reviews: [], failed: "401 Unauthorized", through: null }),
       failedAt,
     );
     expect(store.censusPrs()).toHaveLength(1);
@@ -902,8 +911,126 @@ describe("the census", () => {
 
     const [run] = store.censusRuns();
     expect(run!.failed).toBe("401 Unauthorized");
-    expect(run!.at).toEqual(failedAt);
+    expect(run!.at).toEqual(AT);
+    expect(run!.attemptedAt).toEqual(failedAt);
+    // Still 1: the counts describe the stored history, and the failure wrote
+    // none of it away.
+    expect(run!.prs).toBe(1);
+    expect(run!.watermark).toBe("2026-05-31T23:55:00.000Z");
+    store.close();
+  });
+
+  test("a project that has never been read records the failure and nothing else", async () => {
+    const store = await mem();
+    const failedAt = new Date("2026-07-01T00:00:00.000Z");
+    store.writeCensus(
+      census({ prs: [], reviews: [], failed: "404", through: null }),
+      failedAt,
+    );
+
+    const [run] = store.censusRuns();
+    expect(run!.failed).toBe("404");
     expect(run!.prs).toBe(0);
+    // Nothing is trusted, so the next read walks the project whole.
+    expect(run!.watermark).toBeNull();
+    store.close();
+  });
+
+  test("an incremental write merges instead of replacing", async () => {
+    // The whole point of `scope`. A delta was never asked about the pull
+    // requests that did not move, so it is not allowed to delete them — and a
+    // full replace here would leave a 336-pull-request project holding five.
+    const store = await mem();
+    store.writeCensus(
+      census({ prs: [censusPr({ number: 1 }), censusPr({ number: 2 })] }),
+      AT,
+    );
+
+    const later = new Date("2026-07-01T00:00:00.000Z");
+    store.writeCensus(
+      census({
+        scope: "incremental",
+        prs: [censusPr({ number: 2, title: "Retitled" })],
+        reviews: [censusReview({ number: 2 })],
+        through: "2026-06-30T23:55:00.000Z",
+      }),
+      later,
+    );
+
+    const prs = store.censusPrs();
+    expect(prs.map((pr) => pr.number)).toEqual([1, 2]);
+    expect(prs.find((pr) => pr.number === 2)?.title).toBe("Retitled");
+
+    const [run] = store.censusRuns();
+    // The counts are the project's history, not the delta's size.
+    expect(run!.prs).toBe(2);
+    expect(run!.at).toEqual(later);
+    expect(run!.watermark).toBe("2026-06-30T23:55:00.000Z");
+    store.close();
+  });
+
+  test("re-reading a pull request replaces its acts rather than doubling them", async () => {
+    // Idempotency is load-bearing rather than theoretical: the watermark carries
+    // a five-minute margin and `updated:>=` is inclusive, so the boundary rows
+    // are re-read on purpose. `census_review` has no key — the sequence of acts
+    // is the interesting part — so the only safe merge is per pull request.
+    const store = await mem();
+    const delta = census({
+      scope: "incremental",
+      prs: [censusPr({ number: 1 })],
+      reviews: [
+        censusReview({ number: 1, reviewer: "bob", act: "commented" }),
+        censusReview({ number: 1, reviewer: "carol", act: "approved" }),
+      ],
+    });
+
+    store.writeCensus(delta, AT);
+    store.writeCensus(delta, AT);
+    store.writeCensus(delta, AT);
+
+    expect(store.censusReviews()).toHaveLength(2);
+    expect(store.censusReviews().map((r) => r.reviewer)).toEqual(["bob", "carol"]);
+    store.close();
+  });
+
+  test("an incremental write leaves an untouched pull request's acts alone", async () => {
+    const store = await mem();
+    store.writeCensus(
+      census({
+        prs: [censusPr({ number: 1 }), censusPr({ number: 2 })],
+        reviews: [
+          censusReview({ number: 1, reviewer: "bob" }),
+          censusReview({ number: 2, reviewer: "carol" }),
+        ],
+      }),
+      AT,
+    );
+
+    store.writeCensus(
+      census({
+        scope: "incremental",
+        prs: [censusPr({ number: 2 })],
+        reviews: [censusReview({ number: 2, reviewer: "dana" })],
+      }),
+      AT,
+    );
+
+    expect(store.censusReviews().map((r) => `${r.number}:${r.reviewer}`)).toEqual([
+      "1:bob",
+      "2:dana",
+    ]);
+    store.close();
+  });
+
+  test("a read that earned no trust leaves the watermark where it was", async () => {
+    const store = await mem();
+    store.writeCensus(census(), AT);
+
+    store.writeCensus(census({ truncated: true, through: null }), AT);
+
+    // What was trusted before is still trusted; it simply did not move forward.
+    expect(store.censusRuns()[0]!.watermark).toBe("2026-05-31T23:55:00.000Z");
+    expect(store.censusRuns()[0]!.truncated).toBe(true);
     store.close();
   });
 
@@ -978,6 +1105,9 @@ describe("the census", () => {
       }),
       AT,
     );
+    // Explicit since v7: the rebuild is a full-corpus rescan, so the engine
+    // pays it once per run instead of once per project.
+    store.recomputeContributors();
 
     expect(store.contributors()).toEqual([
       {
@@ -1031,6 +1161,7 @@ describe("the census", () => {
       }),
       AT,
     );
+    store.recomputeContributors();
     expect(store.contributors().find((c) => c.username === "dana")).toEqual({
       provider: "gitlab",
       username: "dana",
@@ -1052,12 +1183,13 @@ describe("the census", () => {
       }),
       AT,
     );
+    store.recomputeContributors();
     expect(store.contributors()).toEqual([]);
     expect(store.censusPrs()).toHaveLength(1);
     store.close();
   });
 
-  test("contributors span projects and are recomputed on every replace", async () => {
+  test("contributors span projects and are rebuilt from whatever is stored", async () => {
     const store = await mem();
     store.writeCensus(census(), AT);
     store.writeCensus(
@@ -1068,9 +1200,11 @@ describe("the census", () => {
       }),
       AT,
     );
+    store.recomputeContributors();
     expect(store.contributors().find((c) => c.username === "alice")?.prs).toBe(2);
 
     store.writeCensus(census({ repo: "org/other", prs: [], reviews: [] }), AT);
+    store.recomputeContributors();
     expect(store.contributors().find((c) => c.username === "alice")?.prs).toBe(1);
     store.close();
   });
@@ -1554,6 +1688,7 @@ describe("a project's activity mark", () => {
     const store = await mem();
     store.addProject("github", "org/repo", AT);
     store.writeCensus(census(), AT);
+    store.recomputeContributors();
     expect(store.setProjectActive("github", "org/repo", false)).toBe(true);
 
     expect(store.censusPrs()).toHaveLength(1);
@@ -1673,6 +1808,7 @@ describe("a person's activity mark", () => {
     const store = await mem();
     store.addProject("github", "org/repo", AT);
     store.writeCensus(census(), AT);
+    store.recomputeContributors();
     store.setPersonActive("github:alice", false, LATER);
 
     expect(store.censusPrs({ author: "alice" })).toHaveLength(1);

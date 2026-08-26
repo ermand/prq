@@ -197,21 +197,43 @@ does this project have" or "who works on it", and not by omission: the scan is
 belonging to somebody else.
 
 The census is the other axis — every pull request in every configured project,
-whatever its state and whoever opened it, kept durably:
+whatever its state and whoever opened it, kept durably. The first census of a
+project reads all of it; every census after that reads only what moved:
 
 ```bash
-prq census
+prq census          # what moved since the last census
+prq census --full   # re-read every project whole
 ```
 
-Measured here: 2181 pull requests and 3565 review acts across 20 projects,
-2m21s, about 55 rate-limit points of 5000. That cost is why it is a separate
-command that you run occasionally, and never something a page load triggers.
+Measured here on a 336-pull-request project: the first run took **19.7s** over 4
+requests; the second took **0.68s** in one request at one rate-limit point, and
+the 26-day catch-up in between took 9.5s for 170 pull requests and 564 review
+acts. Across the 20 configured projects the full walk is 2181 pull requests,
+~2m21s and about 55 points of 5000.
+
+How it stays honest is worth knowing, because it decides when you need `--full`:
+
+- An incremental read **merges**; only a full one **replaces**. A search for what
+  moved was never asked about anything else, so it cannot tell a pull request
+  that has been quiet from one that has been deleted. `--full` is the
+  reconciliation pass that drops rows for pull requests that are gone — squashed
+  history, a transferred repo, a deleted fork.
+- The floor is set five minutes behind the previous read, so the boundary is
+  deliberately re-read. A burst of comment-reviews coalesces into a single
+  `updated_at`, leaving trailing acts up to six seconds past it, and a floor set
+  exactly would skip them for ever. Re-reading is free of duplicates: a pull
+  request's review acts are replaced wholesale each time it is read.
+- A failed or truncated project keeps its rows, its age **and** its floor, and
+  only the attempt is recorded — for the same reason a partial scan is never
+  committed.
+- **GitLab always walks whole**, and that is deliberate. Its merge-request
+  connection is ordered by creation, so the only early stop available would miss
+  edits to old merge requests and silently undercount reviews for ever. The sound
+  version needs a live credential to verify.
 
 It writes its own tables. A census never touches the board's rows, and a sync
 never touches the census — one is fast, ego-scoped and destructive, the other is
-slow, repo-wide and accumulative. A project that fails is recorded as failed and
-its previous history is left alone, for the same reason a partial scan is never
-committed.
+slow, repo-wide and accumulative.
 
 ### Projects
 
@@ -356,7 +378,8 @@ affordable because the list is explicit and small.
 ## Other commands
 
 ```bash
-prq census                                 # read every project's full history
+prq census                                 # read what moved since the last census
+prq census --full                          # re-read every project whole
 prq projects list                          # what is tracked
 prq projects add github owner/repo         # takes effect immediately
 prq projects rm gitlab group/sub/project   # untracks; stored history survives

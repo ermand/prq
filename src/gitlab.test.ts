@@ -12,7 +12,7 @@ import {
   toMergeStateFromStatus,
   verdictOf,
 } from "./gitlab";
-import { MAX_PAGES } from "./census";
+import { MAX_PAGES, WATERMARK_MARGIN_MS } from "./census";
 import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
@@ -763,7 +763,12 @@ describe("the census walk", () => {
     expect(census.failed).toBeNull();
   });
 
-  test("a watermark ends the walk at the first row the caller already holds", async () => {
+  test("a watermark is accepted and ignored, and the walk says so", async () => {
+    // Deliberate (ticket 0028). This connection is created_at DESC, so the only
+    // early stop available cuts on creation — and "created since X" is not
+    // "moved since X". Merged as a delta it would stop revisiting old merge
+    // requests for ever, so GitLab walks whole until `updatedAfter:` can be
+    // verified against a live credential.
     process.env.GITLAB_TOKEN = "t";
     const seen = serveCensus([
       {
@@ -772,33 +777,34 @@ describe("the census walk", () => {
           censusNode({ iid: "2", createdAt: "2026-06-02T00:00:00Z" }),
           censusNode({ iid: "1", createdAt: "2026-05-01T00:00:00Z" }),
         ],
-        hasNextPage: true,
       },
     ]);
 
     const census = await gitlabCensus.censusRepo("g/s/p", "2026-06-02T00:00:00Z");
 
-    expect(census.prs.map((p) => p.number)).toEqual([3]);
-    // And it did not ask for the page after the one it stopped inside.
+    expect(census.prs.map((p) => p.number)).toEqual([3, 2, 1]);
+    expect(census.scope).toBe("full");
     expect(seen).toHaveLength(1);
   });
 
-  test("an offset-bearing watermark compares as the same instant", async () => {
-    // Both sides are canonicalised before the string compare. Without that,
-    // `2026-06-02T02:00:00+02:00` sorts after `2026-06-03T00:00:00Z`.
+  test("a whole walk still earns a watermark", async () => {
+    // The column means the same thing for both providers even though only one
+    // reads it back: the instant the stored history is trusted through.
     process.env.GITLAB_TOKEN = "t";
-    serveCensus([
-      {
-        nodes: [
-          censusNode({ iid: "3", createdAt: "2026-06-03T00:00:00Z" }),
-          censusNode({ iid: "2", createdAt: "2026-06-02T00:00:00Z" }),
-        ],
-        hasNextPage: true,
-      },
-    ]);
+    serveCensus([{ nodes: [censusNode()] }]);
+    const before = Date.now();
+    const census = await gitlabCensus.censusRepo("g/s/p", null);
+    expect(before - new Date(census.through!).getTime()).toBeGreaterThanOrEqual(
+      WATERMARK_MARGIN_MS,
+    );
+  });
 
-    const census = await gitlabCensus.censusRepo("g/s/p", "2026-06-02T02:00:00+02:00");
-    expect(census.prs.map((p) => p.number)).toEqual([3]);
+  test("a truncated walk earns none", async () => {
+    process.env.GITLAB_TOKEN = "t";
+    serveCensus([{ nodes: [censusNode()], hasNextPage: true }]);
+    const census = await gitlabCensus.censusRepo("g/s/p", null);
+    expect(census.truncated).toBe(true);
+    expect(census.through).toBeNull();
   });
 
   test("a cancelled census rejects instead of blaming the project", async () => {

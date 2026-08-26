@@ -33,10 +33,13 @@ export function parseArgs(argv: string[]): {
   statePath: string | undefined;
   port: number | undefined;
   open: boolean;
+  /** `prq census --full`: ignore every watermark and re-read each project whole. */
+  full: boolean;
 } {
   let statePath: string | undefined;
   let port: number | undefined;
   let open = true;
+  let full = false;
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -64,11 +67,15 @@ export function parseArgs(argv: string[]): {
       open = false;
       continue;
     }
+    if (arg === "--full") {
+      full = true;
+      continue;
+    }
     // Read positionally, the subcommand was invisible behind a preceding flag:
     // `prq --state x sync` silently opened the dashboard instead of syncing.
     if (!arg.startsWith("-")) positional.push(arg);
   }
-  return { command: positional[0], positional, statePath, port, open };
+  return { command: positional[0], positional, statePath, port, open, full };
 }
 
 /**
@@ -244,7 +251,7 @@ class SilentFailure extends Error {}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const { command, positional, statePath: override, port, open } = parseArgs(args);
+  const { command, positional, statePath: override, port, open, full } = parseArgs(args);
 
   if (args.includes("--help") || args.includes("-h")) {
     let effective = storePath();
@@ -259,11 +266,12 @@ async function main(): Promise<void> {
         "  prq            open the dashboard on the last synced state\n" +
         "  prq web        open the same board in a browser\n" +
         "  prq sync       sync every configured provider, then report what changed\n" +
-        "  prq census     read every project's full history, for the dashboards\n" +
+        "  prq census     read what moved since the last census, for the dashboards\n" +
         "  prq init       write an example config\n" +
         "  --state <path> use this state database instead of the configured one\n" +
         "  --port <n>     port for `web` (default 4177)\n" +
         "  --no-open      do not launch a browser for `web`\n" +
+        "  --full         for `census`: re-read every project whole, ignoring watermarks\n" +
         `\nconfig: ${configPath()}\nstate:  ${effective}\n`,
     );
     return;
@@ -331,18 +339,32 @@ async function main(): Promise<void> {
 
     if (command === "census") {
       // Progress is printed as each project lands, not collected and dumped at
-      // the end: the run takes minutes, and silence for minutes is
+      // the end: a full run takes minutes, and silence for minutes is
       // indistinguishable from a hang.
-      const runs = await performCensus(store, config.projects, (p) => {
-        const state = p.failed !== null ? `FAILED — ${p.failed}` : p.truncated
-          ? `${p.prs} pull requests, TRUNCATED at the paging ceiling`
-          : `${p.prs} pull requests, ${p.reviews} review(s)`;
-        process.stdout.write(`[${p.index}/${p.total}] ${p.provider}:${p.repo} — ${state}\n`);
+      //
+      // The tracked list, not the config's: `prq projects add` writes to the
+      // store, and a census reading the file would silently skip a project the
+      // driver had just added and censused nothing for.
+      const runs = await performCensus(store, tracking.projects, {
+        full,
+        onProgress: (p) => {
+          const state =
+            p.failed !== null
+              ? `FAILED — ${p.failed}`
+              : p.truncated
+                ? `${p.prs} pull requests, TRUNCATED at the paging ceiling`
+                : p.scope === "incremental"
+                  ? `${p.prs} moved, ${p.reviews} review(s)`
+                  : `${p.prs} pull requests, ${p.reviews} review(s)`;
+          process.stdout.write(`[${p.index}/${p.total}] ${p.provider}:${p.repo} — ${state}\n`);
+        },
       });
       const failed = runs.filter((r) => r.failed !== null);
-      const total = runs.reduce((n, r) => n + r.prs, 0);
+      const read = runs.reduce((n, r) => n + r.prs, 0);
+      const whole = runs.filter((r) => r.failed === null && r.scope === "full").length;
       process.stdout.write(
-        `\n${total} pull requests across ${runs.length - failed.length} project(s)\n`,
+        `\n${read} pull request(s) read across ${runs.length - failed.length} project(s)` +
+          `${whole === runs.length - failed.length ? "" : `, ${whole} walked whole`}\n`,
       );
       if (failed.length > 0) throw new SilentFailure();
       return;

@@ -83,6 +83,27 @@ export interface RepoCensus {
   prs: CensusPr[];
   reviews: CensusReview[];
   /**
+   * How completely this read covers the project, and therefore what the store
+   * is allowed to do with it.
+   *
+   * `full` may replace the project's stored history: everything the project has
+   * was looked at, so a row that did not come back is a row that is gone.
+   * `incremental` may only merge, because a walk bounded by a watermark cannot
+   * tell a pull request that has not moved from one that has been deleted. Only
+   * a `full` read ever prunes.
+   */
+  scope: "full" | "incremental";
+  /**
+   * The instant this project's history is trusted through, or null when this
+   * read earned no trust — it failed, or it stopped at the paging ceiling, or
+   * the provider cannot bound a walk soundly.
+   *
+   * Deliberately not "when the walk finished": a pull request updated *during* a
+   * two-minute walk may already have been paged past, so the value is taken from
+   * before the first request, less a margin.
+   */
+  through: string | null;
+  /**
    * How complete the review side is. `approximate` means review acts are
    * present but unattributable in time, so anything latency-shaped must be
    * withheld rather than guessed.
@@ -94,12 +115,38 @@ export interface RepoCensus {
   truncated: boolean;
 }
 
+/**
+ * How far behind the walk's start a watermark is set.
+ *
+ * Not zero, and the reason is measured (ticket 0024): a burst of `COMMENTED`
+ * reviews coalesces into one `updated_at` bump, leaving trailing members up to
+ * **6 seconds** past it — durably, still visible fifteen days later on
+ * `nebulaltd/pok-auctions#240`. A watermark at exactly the last seen instant
+ * would skip those forever. Five minutes is 6s of measured floor plus room for
+ * the search index and edge caches, and it costs only the pull requests that
+ * moved in those five minutes being re-read.
+ */
+export const WATERMARK_MARGIN_MS = 5 * 60_000;
+
+/**
+ * Where GitHub's search stops paging, measured live in ticket 0024.
+ *
+ * A project with more moved pull requests than this cannot be read incrementally
+ * at all: the tail is unreachable through search, and a prefix dressed as a
+ * delta would be merged as if it were whole. Past this the per-repository walk
+ * has to come back.
+ */
+export const SEARCH_CAP = 1000;
+
 /** One provider's census operation. Mirrors `ProviderClient` in providers.ts. */
 export interface CensusClient {
   /**
-   * Reads one project completely. `since` bounds the walk: pages arrive newest
-   * first, so a caller that already holds older rows can stop early. Full
-   * history when null.
+   * Reads one project. `since` is an offer, not an instruction: a caller passes
+   * the instant it already trusts, and a provider that can bound a walk soundly
+   * uses it and answers `scope: "incremental"`. A provider that cannot — GitLab's
+   * connection is ordered by creation, so a watermark would silently miss edits
+   * to old merge requests — ignores it and answers `scope: "full"`. Full history
+   * when null.
    */
   censusRepo(repo: string, since: string | null, signal?: AbortSignal): Promise<RepoCensus>;
 }

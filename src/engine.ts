@@ -212,8 +212,15 @@ export interface CensusProgress {
   /** 1-based, over every project in the run. */
   index: number;
   total: number;
+  /**
+   * What this read returned — the whole project on a `full` read, and only the
+   * pull requests that moved on an `incremental` one. The stored total is
+   * `censusRuns()`, not this.
+   */
   prs: number;
   reviews: number;
+  /** How much of the project this read covered. */
+  scope: "full" | "incremental";
   failed: string | null;
   truncated: boolean;
 }
@@ -223,76 +230,108 @@ const CENSUS_CLIENTS: Record<Provider, CensusClient> = {
   gitlab: gitlabCensus,
 };
 
+export interface CensusOptions {
+  onProgress?: (progress: CensusProgress) => void;
+  signal?: AbortSignal;
+  /**
+   * Ignore every watermark and read each project whole.
+   *
+   * The reconciliation pass, and the only thing that removes a pull request an
+   * incremental read cannot see is gone. Also the way out of a suspect history:
+   * an incremental census can only ever add to what is already stored.
+   */
+  full?: boolean;
+}
+
 /**
  * Censuses every configured project, one at a time, committing each as it lands.
  *
  * Sequential by design. GitHub's secondary rate limits punish concurrency far
- * harder than the primary budget this costs (55 points of 5000), and a project
- * committed the moment it is read means an interrupted census keeps everything
- * it already earned.
+ * harder than the primary budget this costs, and a project committed the moment
+ * it is read means an interrupted census keeps everything it already earned.
  *
- * `since` is deliberately not plumbed through from the CLI. `writeCensus` is a
- * full replace scoped to one project, so a bounded walk would delete the
- * history and write back only the recent slice — the flag would silently
- * destroy exactly the data it appears to preserve. An incremental census needs
- * a merging write first.
+ * Incremental by default, from the watermark each project's last good read left
+ * behind. A project with no watermark — never censused, or last censused by a
+ * build before v7 — is read whole, and so is every project when `full` is set.
+ * The provider decides whether it can honour the watermark at all and says so in
+ * `scope`; the store then merges or replaces accordingly.
  */
 export async function performCensus(
   store: Store,
   projects: Record<Provider, string[]>,
-  onProgress?: (progress: CensusProgress) => void,
-  signal?: AbortSignal,
+  options: CensusOptions = {},
 ): Promise<CensusProgress[]> {
+  const { onProgress, signal, full = false } = options;
   const queue = PROVIDER_ORDER.flatMap((provider) =>
     (projects[provider] ?? []).map((repo) => ({ provider, repo })),
   );
+  // Read once, before the first request: a run's floors must not shift under it
+  // as its own writes land.
+  const watermarks: Record<string, string | null> = {};
+  for (const run of store.censusRuns()) {
+    watermarks[`${run.provider}:${run.repo}`] = run.watermark;
+  }
   const done: CensusProgress[] = [];
 
-  for (const [i, { provider, repo }] of queue.entries()) {
-    signal?.throwIfAborted();
-    let progress: CensusProgress;
-    try {
-      const census = await CENSUS_CLIENTS[provider].censusRepo(repo, null, signal);
-      store.writeCensus(census, new Date());
-      progress = {
-        provider,
-        repo,
-        index: i + 1,
-        total: queue.length,
-        prs: census.prs.length,
-        reviews: census.reviews.length,
-        failed: census.failed,
-        truncated: census.truncated,
-      };
-    } catch (error: unknown) {
-      // One unreachable project must not abandon the rest of the run — the
-      // driver's GitLab token has expired mid-operation before.
-      if (signal?.aborted) throw error;
-      progress = {
-        provider,
-        repo,
-        index: i + 1,
-        total: queue.length,
-        prs: 0,
-        reviews: 0,
-        failed: sanitize(error instanceof Error ? error.message : String(error)),
-        truncated: false,
-      };
-      store.writeCensus(
-        {
+  try {
+    for (const [i, { provider, repo }] of queue.entries()) {
+      signal?.throwIfAborted();
+      const since = full ? null : (watermarks[`${provider}:${repo}`] ?? null);
+      let progress: CensusProgress;
+      try {
+        const census = await CENSUS_CLIENTS[provider].censusRepo(repo, since, signal);
+        store.writeCensus(census, new Date());
+        progress = {
           provider,
           repo,
-          prs: [],
-          reviews: [],
-          reviewPrecision: "exact",
-          failed: progress.failed,
+          index: i + 1,
+          total: queue.length,
+          prs: census.prs.length,
+          reviews: census.reviews.length,
+          scope: census.scope,
+          failed: census.failed,
+          truncated: census.truncated,
+        };
+      } catch (error: unknown) {
+        // One unreachable project must not abandon the rest of the run — the
+        // driver's GitLab token has expired mid-operation before.
+        if (signal?.aborted) throw error;
+        progress = {
+          provider,
+          repo,
+          index: i + 1,
+          total: queue.length,
+          prs: 0,
+          reviews: 0,
+          scope: "full",
+          failed: sanitize(error instanceof Error ? error.message : String(error)),
           truncated: false,
-        },
-        new Date(),
-      );
+        };
+        store.writeCensus(
+          {
+            provider,
+            repo,
+            prs: [],
+            reviews: [],
+            scope: "full",
+            through: null,
+            reviewPrecision: "exact",
+            failed: progress.failed,
+            truncated: false,
+          },
+          new Date(),
+        );
+      }
+      done.push(progress);
+      onProgress?.(progress);
     }
-    done.push(progress);
-    onProgress?.(progress);
+  } finally {
+    // Once per run rather than once per project: the rebuild is a full-corpus
+    // rescan, and it was ~60ms of the census's 92ms of write-lock time when
+    // twenty projects each paid it. In a `finally` because it is derived from
+    // whatever landed — a cancelled run must not leave the roster describing a
+    // corpus that has already changed underneath it.
+    if (done.some((p) => p.failed === null)) store.recomputeContributors();
   }
 
   return done;

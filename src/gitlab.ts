@@ -41,6 +41,7 @@ import {
   toPrState,
   toReviewAct,
   toTime,
+  WATERMARK_MARGIN_MS,
   type CensusClient,
   type CensusPr,
   type CensusReview,
@@ -699,17 +700,30 @@ function censusPrOf(repo: string, mr: RawCensusMr): CensusPr {
 }
 
 export const gitlabCensus: CensusClient = {
-  async censusRepo(repo, since, signal): Promise<RepoCensus> {
+  /**
+   * Always walks the project whole, and says so.
+   *
+   * `since` is accepted and **ignored**, which is a decision rather than an
+   * omission (ticket 0028). This connection is ordered `created_at DESC` — the
+   * highest iid arrives first, verified live — so the only early stop available
+   * cuts on creation, and "merge requests *created* since X" is not "merge
+   * requests that *moved* since X". Merged into stored history as a delta it
+   * would silently stop revisiting old merge requests, and the review counts the
+   * people pages are built on would drift down for ever.
+   *
+   * The sound version is `updatedAfter:` with `sort: UPDATED_DESC`, which GitLab
+   * does offer. It is not here because it cannot be verified: the driver's glab
+   * credential expired on 2026-08-21 and `glab auth login` is interactive. Until
+   * then a GitLab project costs its ~6 pages, which is what the map already says
+   * about closing 0025's unauthenticated measurements.
+   */
+  async censusRepo(repo, _since, signal): Promise<RepoCensus> {
     // The scan's token path, including the OAuth staleness check, for a sharper
     // reason than the scan has: a census is ~6 pages at ~2.6s each against the
     // configured projects, and glab's OAuth token lives two hours, so a token
     // that lapses mid-walk abandons a multi-minute walk with a bare 401.
     const token = await gitlab.token();
-
-    // Both sides of the comparison must be canonical: GitLab returns offsets, not
-    // always `Z`, and a watermark is caller-supplied. Compared as strings, which
-    // is only chronological once the offsets agree.
-    const watermark = since === null || since === "" ? null : canonicalTime(since);
+    const startedAt = Date.now();
 
     const prs: CensusPr[] = [];
     const reviews: CensusReview[] = [];
@@ -747,24 +761,11 @@ export const gitlabCensus: CensusClient = {
           break;
         }
 
-        let reached = false;
         for (const node of connection.nodes ?? []) {
-          const createdAt = toTime(node.createdAt) ?? "";
-          // The connection is ordered created_at DESC (verified live: the highest
-          // iid arrives first), so `createdAt` is the only key monotone across
-          // this stream and the early stop has to cut on it. The cost is real and
-          // one-sided: an old MR updated after the watermark is not revisited,
-          // where GitHub's UPDATED_AT-ordered walk would catch it. A caller that
-          // needs late edits to old MRs must walk without `since`.
-          if (watermark !== null && createdAt !== "" && createdAt <= watermark) {
-            reached = true;
-            break;
-          }
           const row = censusPrOf(repo, node);
           prs.push(row);
           reviews.push(...censusReviewsOf(repo, row.number, node));
         }
-        if (reached) break;
 
         const { hasNextPage, endCursor } = connection.pageInfo ?? {};
         // No cursor means there is nowhere to go, whatever `hasNextPage` claims —
@@ -790,6 +791,16 @@ export const gitlabCensus: CensusClient = {
       // a half-walked project must not read as a complete one.
       prs: failed === null ? prs : [],
       reviews: failed === null ? reviews : [],
+      // Always whole, so the store may replace: a merge request that has gone is
+      // one this walk did not return.
+      scope: "full",
+      // A watermark is still recorded on success, because a whole walk does earn
+      // one — it is simply never used to bound the next walk here. It costs
+      // nothing and it means the column means the same thing for both providers.
+      through:
+        failed === null && !truncated
+          ? new Date(startedAt - WATERMARK_MARGIN_MS).toISOString()
+          : null,
       // Never `exact`: no GitLab review source carries a timestamp.
       reviewPrecision: "approximate",
       failed,

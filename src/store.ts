@@ -43,7 +43,7 @@ import {
 import type { ForgeRequest } from "./traffic";
 
 /** Bumped whenever the schema or the shape of a stored PR changes. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /**
  * The oldest schema version whose stored `pr` payloads this build can still
@@ -141,21 +141,32 @@ CREATE TABLE IF NOT EXISTS census_review (
   at       TEXT
 );
 
--- One row per project, overwritten each census: when it last ran, and whether
--- what it wrote was whole.
+-- One row per project: when it last ran, whether what it wrote was whole, and
+-- how far forward its history is trusted.
+--
+-- v7 split three meanings that used to share one column. Now: at is the last
+-- *successful* read, attempted_at is the last attempt of any kind, and
+-- watermark is the instant the stored history is trusted through — which is what
+-- bounds the next incremental read. A failure moves only attempted_at; before v7
+-- it overwrote at, so a throttle made a project look freshly censused while its
+-- rows were days old.
 CREATE TABLE IF NOT EXISTS census_run (
-  provider  TEXT    NOT NULL,
-  repo      TEXT    NOT NULL,
-  at        TEXT    NOT NULL,
-  prs       INTEGER NOT NULL,
-  reviews   INTEGER NOT NULL,
-  failed    TEXT,
-  truncated INTEGER NOT NULL,
+  provider     TEXT    NOT NULL,
+  repo         TEXT    NOT NULL,
+  at           TEXT    NOT NULL,
+  prs          INTEGER NOT NULL,
+  reviews      INTEGER NOT NULL,
+  failed       TEXT,
+  truncated    INTEGER NOT NULL,
+  watermark    TEXT,
+  attempted_at TEXT,
   PRIMARY KEY (provider, repo)
 );
 
--- Derived, never authoritative: recomputed from the census tables after every
--- successful replace, so it can never drift from the rows it summarises.
+-- Derived, never authoritative: rebuilt from the census tables by
+-- recomputeContributors, which the engine calls once per census run rather
+-- than once per project — the rescan is over the whole corpus, so paying it
+-- twenty times a run was ~60ms of the census's 92ms of write-lock time.
 CREATE TABLE IF NOT EXISTS contributor (
   provider   TEXT    NOT NULL,
   username   TEXT    NOT NULL,
@@ -315,6 +326,7 @@ interface SyncRow {
 export interface CensusRun {
   provider: Provider;
   repo: string;
+  /** The last **successful** read. A failure no longer moves it. */
   at: Date;
   prs: number;
   reviews: number;
@@ -322,6 +334,14 @@ export interface CensusRun {
   failed: string | null;
   /** True when paging hit its ceiling, so the stored rows are a prefix. */
   truncated: boolean;
+  /**
+   * The instant this project's history is trusted through, and therefore the
+   * floor the next incremental read is bounded by. Null means nothing is
+   * trusted yet and the next read walks the project whole.
+   */
+  watermark: string | null;
+  /** The last attempt of any kind, successful or not. */
+  attemptedAt: Date | null;
 }
 
 /**
@@ -443,6 +463,8 @@ interface CensusRunRow {
   reviews: number;
   failed: string | null;
   truncated: number;
+  watermark: string | null;
+  attempted_at: string | null;
 }
 
 interface ForgeRequestRow {
@@ -808,6 +830,20 @@ export class Store {
       }
     }
 
+    // v6 and earlier kept one timestamp for three meanings. Both columns are
+    // added NULL rather than backfilled from `at`: `at` was overwritten by
+    // failures, so it cannot be read as a watermark, and a wrong watermark is
+    // worse than none — it would bound the next incremental read against an
+    // instant nothing was ever trusted through. NULL means "walk it whole once",
+    // which is exactly the right answer for a file written before v7.
+    if (!fresh && version < 7) {
+      for (const column of ["watermark", "attempted_at"]) {
+        if (!this.hasColumn("census_run", column)) {
+          this.db.run(`ALTER TABLE census_run ADD COLUMN ${column} TEXT`);
+        }
+      }
+    }
+
     this.db.run(INDEXES);
 
     // Scoped to versions whose payload shape this build cannot read, not to any
@@ -1023,45 +1059,78 @@ export class Store {
   }
 
   /**
-   * Replaces one project's census in a single transaction.
+   * Commits one project's census in a single transaction: replacing its history,
+   * merging into it, or recording that the read failed.
    *
-   * A full replace scoped to `(provider, repo)` rather than an upsert: a pull
-   * request the walk no longer sees — squashed history, a transferred repo — would
-   * otherwise sit in the dashboard forever. Another project's rows are never
-   * touched, so one failing repo cannot cost the others their history.
+   * Which of the three is not this method's judgement — it is `census.scope`,
+   * set by the client that did the reading, because only the reader knows what it
+   * looked at:
+   *
+   * - **`full`** replaces. Every pull request the project has was looked at, so
+   *   one that did not come back is one that is gone — squashed history, a
+   *   transferred repo, a deleted fork — and leaving it would park a phantom row
+   *   in the dashboard for ever.
+   * - **`incremental`** merges. A walk bounded by a watermark cannot tell a pull
+   *   request that has not moved from one that has been deleted, so it is not
+   *   allowed to delete anything. Stale rows are the price, and a `full` run is
+   *   what reconciles them.
+   * - **`failed`** writes nothing but the attempt. Replacing good history with a
+   *   partial read is the same mistake `commit` refuses to make for a partial
+   *   scan: the hole would be inherited by every later reading of the project.
+   *
+   * Another project's rows are never touched, so one failing repo cannot cost the
+   * others their history. `contributor` is deliberately **not** rebuilt here —
+   * the rescan is over the whole corpus, so the engine pays it once per run
+   * rather than once per project.
    */
   writeCensus(census: RepoCensus, at: Date): void {
     const run = this.db.transaction(() => {
-      this.db
-        .query(
-          "INSERT OR REPLACE INTO census_run (provider, repo, at, prs, reviews, failed, truncated) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(
-          census.provider,
-          census.repo,
-          at.toISOString(),
-          census.prs.length,
-          census.reviews.length,
-          census.failed,
-          census.truncated ? 1 : 0,
+      const iso = at.toISOString();
+      if (census.failed !== null) {
+        // One statement, so there is no read to be interrupted: a
+        // read-then-write in a deferred transaction fails with
+        // SQLITE_BUSY_SNAPSHOT, which no busy_timeout ever retries. The insert
+        // is only for a project that has never been read at all; for every other
+        // one this moves the attempt and the failure, and leaves `at`, the
+        // counts and the watermark exactly as the last good read left them.
+        this.db
+          .query(
+            `INSERT INTO census_run (provider, repo, at, prs, reviews, failed, truncated, watermark, attempted_at)
+             VALUES (?, ?, ?, 0, 0, ?, 0, NULL, ?)
+             ON CONFLICT(provider, repo) DO UPDATE SET
+               failed = excluded.failed,
+               attempted_at = excluded.attempted_at`,
+          )
+          .run(census.provider, census.repo, iso, census.failed, iso);
+        return;
+      }
+
+      if (census.scope === "full") {
+        this.db
+          .query("DELETE FROM census_pr WHERE provider = ? AND repo = ?")
+          .run(census.provider, census.repo);
+        this.db
+          .query("DELETE FROM census_review WHERE provider = ? AND repo = ?")
+          .run(census.provider, census.repo);
+      } else {
+        // Per pull request, not per project: the acts of one pull request are
+        // replaced wholesale by the acts this read returned for it, which is what
+        // makes an overlapping window idempotent. `census_review` has no key by
+        // design — the same reviewer acts repeatedly and the sequence is the
+        // interesting part — so this is the only way to re-read one without
+        // doubling it.
+        const clearReviews = this.db.query(
+          "DELETE FROM census_review WHERE provider = ? AND repo = ? AND number = ?",
         );
-
-      // A failure records the attempt and stops. Replacing good history with a
-      // partial read is the same mistake `commit` refuses to make for a partial
-      // scan: the hole would be inherited by every later reading of the repo.
-      if (census.failed !== null) return;
-
-      this.db
-        .query("DELETE FROM census_pr WHERE provider = ? AND repo = ?")
-        .run(census.provider, census.repo);
-      this.db
-        .query("DELETE FROM census_review WHERE provider = ? AND repo = ?")
-        .run(census.provider, census.repo);
+        for (const pr of census.prs) clearReviews.run(pr.provider, pr.repo, pr.number);
+      }
 
       // Prepared once and reused: 3309 rows land in one call, and a fresh
-      // prepare per row is the whole cost at that size.
+      // prepare per row is the whole cost at that size. `INSERT OR REPLACE`
+      // rather than `INSERT`: after a full replace there is nothing to collide
+      // with, and on a merge the colliding row is the older copy of this one.
       const insertPr = this.db.query(
-        "INSERT INTO census_pr (provider, repo, number, state, draft, title, url, author, created_at, updated_at, merged_at, closed_at, additions, deletions, files, merged_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO census_pr (provider, repo, number, state, draft, title, url, author, created_at, updated_at, merged_at, closed_at, additions, deletions, files, merged_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       for (const pr of census.prs) {
         insertPr.run(
@@ -1098,6 +1167,60 @@ export class Store {
         );
       }
 
+      // The counts are the project's whole history, not this read's delta: a
+      // five-row incremental write must not make a 336-pull-request project
+      // report five. Counted in the same statement that writes them, so there is
+      // still no read to interrupt.
+      this.db
+        .query(
+          `INSERT INTO census_run (provider, repo, at, prs, reviews, failed, truncated, watermark, attempted_at)
+           VALUES (
+             ?, ?, ?,
+             (SELECT count(*) FROM census_pr WHERE provider = ? AND repo = ?),
+             (SELECT count(*) FROM census_review WHERE provider = ? AND repo = ?),
+             NULL, ?, ?, ?
+           )
+           ON CONFLICT(provider, repo) DO UPDATE SET
+             at = excluded.at,
+             prs = excluded.prs,
+             reviews = excluded.reviews,
+             failed = NULL,
+             truncated = excluded.truncated,
+             -- A read that earned no trust — a prefix — leaves the old watermark
+             -- alone rather than clearing it: what was trusted before is still
+             -- trusted, it simply did not move forward.
+             watermark = coalesce(excluded.watermark, census_run.watermark),
+             attempted_at = excluded.attempted_at`,
+        )
+        .run(
+          census.provider,
+          census.repo,
+          iso,
+          census.provider,
+          census.repo,
+          census.provider,
+          census.repo,
+          census.truncated ? 1 : 0,
+          census.through,
+          iso,
+        );
+    });
+    run();
+  }
+
+  /**
+   * Rebuilds `contributor` from the census tables.
+   *
+   * Called once per census run, not once per project. It is a full-corpus rescan
+   * — ~3.1ms warm over 2067 pull requests and 3565 reviews — and paying it per
+   * project cost ~60ms of the census's 92ms of total write-lock time, which an
+   * incremental census writing a five-row delta would still have paid in full.
+   *
+   * The table is derived, so the cost of skipping it is bounded: until the next
+   * run the roster is one census behind. Nothing reads it to make a decision.
+   */
+  recomputeContributors(): void {
+    const run = this.db.transaction(() => {
       this.db.run("DELETE FROM contributor");
       this.db.run(RECOMPUTE_CONTRIBUTORS);
     });
@@ -1174,7 +1297,10 @@ export class Store {
       );
   }
 
-  /** When each project was last censused, and whether the result was whole. */
+  /**
+   * When each project was last censused, whether the result was whole, and how
+   * far forward its history is trusted.
+   */
   censusRuns(): CensusRun[] {
     return this.db
       .query<CensusRunRow, []>("SELECT * FROM census_run ORDER BY provider, repo")
@@ -1184,6 +1310,7 @@ export class Store {
         // An unreadable timestamp would reach `toISOString` in the header and
         // throw there instead of here.
         if (!isProvider(row.provider) || Number.isNaN(at.getTime())) return [];
+        const attempted = row.attempted_at === null ? null : new Date(text(row.attempted_at));
         return [
           {
             provider: row.provider,
@@ -1193,6 +1320,12 @@ export class Store {
             reviews: toCount(row.reviews),
             failed: row.failed === null ? null : text(row.failed),
             truncated: row.truncated === 1,
+            // A watermark that cannot be read is no watermark: the next read
+            // walks the project whole, which is always safe. It reaches a search
+            // qualifier, so `buildCensusSearch` refuses anything that is not an
+            // instant anyway.
+            watermark: stamp(row.watermark),
+            attemptedAt: attempted !== null && !Number.isNaN(attempted.getTime()) ? attempted : null,
           },
         ];
       });

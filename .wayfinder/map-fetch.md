@@ -68,14 +68,14 @@ Notes.
   - **No throttle has ever been recorded.** `census_run.failed` is NULL for all
     20 projects; zero truncations; the last census ran `2026-08-20T13:15Z`.
     Whatever fired was never persisted, which is itself a finding.
-  - **The census re-walks everything, every run.** 2181 pull requests and 3565
-    review acts, ~55 pages, ~2m21s. `since` is deliberately unplumbed because
-    `writeCensus` (`src/store.ts:899-925`) is a **full replace** scoped to
-    `(provider, repo)`: a bounded walk would delete the history and write back
-    only the recent slice. The load is structural.
-  - **A failed census keeps its rows but loses its age.** `writeCensus` returns
-    early on `failed !== null` (`src/store.ts:918`) *after* having already
-    replaced the `census_run` row — so a throttle overwrites `at`.
+  - ~~**The census re-walks everything, every run.**~~ **Fixed by
+    [0028](./tickets/0028-incremental-census.md).** It was 2181 pull requests and
+    3565 review acts, ~55 pages, ~2m21s, because `writeCensus` was a full replace
+    scoped to `(provider, repo)`. The write now merges when the reader says the
+    read was bounded, so the steady state is one request per project.
+  - ~~**A failed census keeps its rows but loses its age.**~~ **Fixed by 0028**:
+    `at`, `attempted_at` and `watermark` are three columns as of schema v7, and a
+    failure moves only the middle one.
   - **The sync is 2 GraphQL requests per provider**, run 29 times in 7 days.
     **Corrected 2026-08-26**: at cost **2** each, not 1, so 4 points per
     provider — measured in 0023, computed in `scanCost`, and now recorded on
@@ -181,7 +181,24 @@ Notes.
   0025's per-IP finding from code rather than from a probe. Declared cost is now
   computed before sending (`pointCost` in `src/query.ts`, pinned to all eight of
   0023's measured rows), which also settles the map's "2 points per sync" line
-  below: **it is 4 per provider**.
+  above: **it is 4 per provider**.
+- [How a census becomes incremental without losing what disappeared](./tickets/0028-incremental-census.md)
+  — **built, and the biggest lever on the map is pulled.** A second census of a
+  336-PR project is **one request, one point, 0.68s** against 4 requests and
+  19.7s for the first; a 26-day catch-up of 170 pull requests and 564 review acts
+  cost 2 requests and left the stored totals at exactly 336 and 1140, which is
+  the idempotency proof. The fetch is `search(type: ISSUE, "… updated:>=")`
+  sharing its node selection with the full walk; above the measured 1000-result
+  cap the search is abandoned on its first page and the project is walked whole.
+  The write no longer decides: `RepoCensus.scope` is set by the reader, `full`
+  replaces and `incremental` merges — a bounded read cannot tell a quiet pull
+  request from a deleted one, so it gets no vote, and `prq census --full` is the
+  reconciliation pass. Reviews merge per pull request, which keeps
+  `census_review` unkeyed. Schema v7 splits `at`, `attempted_at` and `watermark`,
+  which also fixes *"a failed census keeps its rows but loses its age"* above.
+  `contributor` is rebuilt once per run instead of once per project. **GitLab
+  stays whole on purpose** — its connection is `created_at DESC`, so the only
+  early stop available would silently stop revisiting old merge requests.
 
 ## Not yet specified
 
@@ -206,10 +223,10 @@ Notes.
   size can be *computed* rather than guessed and the hard-coded `first:50` has no
   reason to survive. Durable checkpoints are the other missing half. Still not
   ticketed because a thinner field set for huge projects is a separate call.
-- **What `census_run.at` means once a census is incremental.** Today it is "when
-  we last walked", and a failure overwrites it. With a watermark it has to mean
-  "how far forward the history is trusted", which is a different value and may
-  need a second column.
+- ~~**What `census_run.at` means once a census is incremental.**~~ **Answered by
+  [0028](./tickets/0028-incremental-census.md)**: it took three columns, not one
+  and not two. `at` is the last successful read, `attempted_at` the last attempt,
+  `watermark` the instant the history is trusted through. Schema v7.
 - **Whether the queue should defend against traffic prq does not own.** Sharper
   after 0023 and 0025, and worse than charting assumed: GitLab enforces a second
   2000/min ceiling **per IP**, shared with `gh` and with any coding agent on this
@@ -222,7 +239,10 @@ Notes.
   than-200 complexity limit and the Free-tier specifics are cited from 0019 or
   from source rather than observed. Each gap in that file names the command that
   closes it. Needs `glab auth login`, which is interactive and the driver's to
-  run.
+  run. **Sharper after 0028**: it now also blocks the GitLab half of the
+  incremental census. `updatedAfter:` with `sort: UPDATED_DESC` is the sound
+  version of the walk and cannot be verified without that credential, so GitLab
+  pays its full walk every run while GitHub pays one request.
 
 ## Out of scope
 

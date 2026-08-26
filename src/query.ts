@@ -93,6 +93,22 @@ export function isValidRepo(repo: string): boolean {
 }
 
 /**
+ * Every field a census row needs, shared by the two ways of reaching one.
+ *
+ * Shared rather than repeated: the full walk and the incremental search store
+ * rows into the same table through the same mapper, so a field present in one
+ * selection and absent from the other would write two different shapes for the
+ * same pull request depending on how it was found.
+ */
+const CENSUS_PR_FIELDS = `
+  number title url state isDraft createdAt updatedAt mergedAt closedAt
+  additions deletions changedFiles
+  author { login }
+  mergedBy { login }
+  reviews(first: ${REVIEW_PAGE}) { nodes { state submittedAt author { login } } }
+`;
+
+/**
  * GraphQL for the census.
  *
  * The scan cannot answer census questions: search is ego-scoped and open-only,
@@ -115,16 +131,57 @@ query Census($owner: String!, $name: String!, $first: Int!, $after: String) {
     pullRequests(first: $first, after: $after, states: [OPEN, CLOSED, MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
       totalCount
       pageInfo { hasNextPage endCursor }
-      nodes {
-        number title url state isDraft createdAt updatedAt mergedAt closedAt
-        additions deletions changedFiles
-        author { login }
-        mergedBy { login }
-        reviews(first: ${REVIEW_PAGE}) { nodes { state submittedAt author { login } } }
-      }
+      nodes { ${CENSUS_PR_FIELDS} }
     }
   }
 }`;
+
+/**
+ * The incremental census: the pull requests of one project that moved since a
+ * given instant, with their reviews, in one request.
+ *
+ * Measured live (ticket 0024, re-measured 2026-08-26 while building 0028):
+ * `search` returned 170 pull requests across all three states with 228 review
+ * acts at **cost 1**, against 27 points for the full walk of the same project.
+ * It is the transport the scan already uses, and the node selection is shared
+ * with `CENSUS_QUERY` above so the two can never drift into storing different
+ * shapes for the same row.
+ *
+ * Its one hard limit is that `search` refuses to page past 1000 results
+ * (`SEARCH_CAP`), which is why the caller checks `issueCount` before trusting
+ * the walk rather than after paging it.
+ */
+export const CENSUS_SEARCH_QUERY = `
+query CensusSearch($q: String!, $first: Int!, $after: String) {
+  rateLimit { cost remaining }
+  search(query: $q, type: ISSUE, first: $first, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { ${CENSUS_PR_FIELDS} } }
+  }
+}`;
+
+/**
+ * An instant a search qualifier may be built from.
+ *
+ * Strict on purpose: the watermark comes back out of the database, and anything
+ * that is not exactly an instant could carry a space and with it a second
+ * qualifier — the same injection `buildSearchQuery` refuses repo names for.
+ */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+/**
+ * The search for everything in one project that moved at or after `since`.
+ *
+ * `updated:>=` is inclusive, measured; combined with the watermark's margin that
+ * means the boundary rows are deliberately re-read, which is why the write has
+ * to be idempotent rather than additive.
+ */
+export function buildCensusSearch(repo: string, since: string): string {
+  if (!isValidRepo(repo)) throw new Error(`not owner/name: ${JSON.stringify(repo)}`);
+  if (!INSTANT.test(since)) throw new Error(`not an instant: ${JSON.stringify(since)}`);
+  return `repo:${repo} is:pr updated:>=${since}`;
+}
 
 /**
  * `CENSUS_QUERY`'s declared cost at a given page size.
