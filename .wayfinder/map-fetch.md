@@ -283,6 +283,24 @@ Notes.
   clock started before the pacing wait, so `ms` counted prq's own waiting as forge
   time and the pacer read it back as spend — fixed, and every `ms`-derived number
   on this map was taken afterwards.
+- [Not fetching what cannot have changed](./tickets/0034-not-asking-twice.md)
+  — **the steady state is now 3 requests, 1 point and 1.33s of forge time for 34
+  projects**, against 34 requests, 32 points and 19.9s. Raised by the driver, and
+  half of it was already solved: the incremental census never re-read a merged
+  pull request. What it *did* do was ask all 32 GitHub projects whether anything
+  had changed, when at a two-hour floor **4 of 32 had moved**. One
+  `search(repo:… repo:… updated:>=)` at cost 1 answers that for the whole fleet
+  in 814ms, and **a probe never advances a watermark** — the search index is
+  eventually consistent, so only a read that looked at a project may move its
+  floor. `--full` split into `--reconcile` (43 requests, **21.0s**) and
+  `--rebuild` (44 requests, 124.8s), because "what disappeared" and "what changed"
+  are different questions: an index page of numbers and instants costs **0.66s
+  against 4.43s** for the same page of payloads. **GitLab is incremental at last**
+  — `updatedAfter` with `sort: UPDATED_DESC`, verified authenticated (329 → 60 → 0
+  as the floor moves, complexity 71 of 250), which closes the gap 0028 had to
+  leave open and stops it re-reading 565 merge requests every pass. The sync was
+  left alone on purpose: it is `is:open`, so it has never fetched an archived pull
+  request, and it cannot be narrowed without losing `left`.
 
 ## Not yet specified
 
@@ -319,14 +337,16 @@ Notes.
   its neighbour, and it cannot see the neighbour's traffic. Too coarse to ticket
   until somebody decides whether prq should degrade politely or simply report it.
 - **Closing the GitLab measurements taken unauthenticated.** 0025 was measured
-  with a dead credential, so the authenticated 2000/min bucket, the 250-rather-
-  than-200 complexity limit and the Free-tier specifics are cited from 0019 or
-  from source rather than observed. Each gap in that file names the command that
-  closes it. Needs `glab auth login`, which is interactive and the driver's to
-  run. **Sharper after 0028**: it now also blocks the GitLab half of the
-  incremental census. `updatedAfter:` with `sort: UPDATED_DESC` is the sound
-  version of the walk and cannot be verified without that credential, so GitLab
-  pays its full walk every run while GitHub pays one request.
+  with a dead credential, so the authenticated 2000/min bucket and the Free-tier
+  specifics are still cited from 0019 or from source rather than observed. Each
+  gap in that file names the command that closes it.
+  **Partly closed 2026-08-26**: the credential is live again, and
+  [0034](./tickets/0034-not-asking-twice.md) used it to verify the two things that
+  were blocking work — the **250** complexity limit, observed on a real census
+  query scoring 71 against it, and `updatedAfter` with `sort: UPDATED_DESC`, which
+  made the GitLab census incremental and stopped it re-reading 565 merge requests
+  every pass. What is left is the rate-limit bucket arithmetic, which needs a
+  throttle nobody wants to provoke.
 
 ## Out of scope
 

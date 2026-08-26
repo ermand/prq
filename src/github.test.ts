@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MAX_PAGES, WATERMARK_MARGIN_MS } from "./census";
-import { githubCensus, readRepoCensus, scan } from "./github";
+import { githubCensus, indexRepoCensus, probeMoved, readRepoCensus, scan } from "./github";
 import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
@@ -822,6 +822,7 @@ describe("the request log", () => {
 
   test("every page of a walk is one row, and the scan declares its own cost", async () => {
     const seen = watchTraffic();
+
     stubFetch((call) => ({ nodes: 1, hasNextPage: call === 0, endCursor: "c" }));
 
     await scan(["o/r"], "token");
@@ -867,5 +868,146 @@ describe("the request log", () => {
     expect(seen[0]?.body).not.toInclude("ghp_secret");
     expect(seen[0]?.detail).not.toInclude("ghp_secret");
     expect(census.failed).not.toInclude("ghp_secret");
+  });
+});
+
+describe("the change probe", () => {
+  /** Answers a probe with the given repo/instant pairs, recording the query. */
+  function stubProbe(
+    pages: Array<{ nodes: Array<{ repo: string; at: string }>; issueCount?: number; hasNextPage?: boolean }>,
+  ): () => string[] {
+    const queries: string[] = [];
+    let call = 0;
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      const sent = JSON.parse(init.body) as { variables: { q?: string } };
+      if (sent.variables.q !== undefined) queries.push(sent.variables.q);
+      const page = pages[Math.min(call++, pages.length - 1)]!;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            search: {
+              issueCount: page.issueCount ?? page.nodes.length,
+              pageInfo: { hasNextPage: page.hasNextPage ?? false, endCursor: "c" },
+              nodes: page.nodes.map((n, i) => ({
+                number: i + 1,
+                updatedAt: n.at,
+                repository: { nameWithOwner: n.repo },
+              })),
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    return () => queries;
+  }
+
+  test("one request names every project that moved, and its newest instant", async () => {
+    // Measured live over 32 repositories: cost 1, 1.97s, and against a two-hour
+    // floor it named four of them. The other 28 are 28 requests that never happen.
+    const queries = stubProbe([
+      {
+        nodes: [
+          { repo: "o/a", at: "2026-08-26T10:00:00Z" },
+          { repo: "o/a", at: "2026-08-26T12:00:00Z" },
+          { repo: "o/c", at: "2026-08-26T11:00:00Z" },
+        ],
+      },
+    ]);
+
+    const moved = await probeMoved(["o/a", "o/b", "o/c"], "token", "2026-08-26T09:00:00Z");
+
+    expect(queries()).toEqual([
+      "repo:o/a repo:o/b repo:o/c is:pr updated:>=2026-08-26T09:00:00.000Z",
+    ]);
+    expect(moved.complete).toBe(true);
+    // The newest per project, not the first seen: the caller compares it against
+    // that project's own watermark.
+    expect(moved.latest).toEqual({
+      "o/a": "2026-08-26T12:00:00.000Z",
+      "o/c": "2026-08-26T11:00:00.000Z",
+    });
+  });
+
+  test("past the search cap it rules nothing out", async () => {
+    // A probe that wrongly rules a project out skips it for ever, so a probe that
+    // cannot see everything must say so rather than answer from a prefix.
+    stubProbe([{ nodes: [{ repo: "o/a", at: "2026-08-26T10:00:00Z" }], issueCount: 1001 }]);
+    const moved = await probeMoved(["o/a", "o/b"], "token", "2026-08-26T09:00:00Z");
+    expect(moved.complete).toBe(false);
+    expect(moved.latest).toEqual({});
+  });
+
+  test("pages until the cursor stops", async () => {
+    stubProbe([
+      { nodes: [{ repo: "o/a", at: "2026-08-26T10:00:00Z" }], issueCount: 2, hasNextPage: true },
+      { nodes: [{ repo: "o/b", at: "2026-08-26T10:30:00Z" }], issueCount: 2 },
+    ]);
+    const moved = await probeMoved(["o/a", "o/b"], "token", "2026-08-26T09:00:00Z");
+    expect(Object.keys(moved.latest).sort()).toEqual(["o/a", "o/b"]);
+  });
+
+  test("an empty fleet asks nothing", async () => {
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    const moved = await probeMoved([], "token", "2026-08-26T09:00:00Z");
+    expect(called).toBe(false);
+    expect(moved).toEqual({ latest: {}, complete: true });
+  });
+});
+
+describe("the index walk", () => {
+  /** Answers an index query with numbers only, and counts the pages. */
+  function stubIndex(pages: number[][]): () => number {
+    let call = 0;
+    globalThis.fetch = (async () => {
+      const page = pages[Math.min(call++, pages.length - 1)]!;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            repository: {
+              pullRequests: {
+                totalCount: pages.flat().length,
+                pageInfo: { hasNextPage: call < pages.length, endCursor: `c${call}` },
+                nodes: page.map((number) => ({ number, updatedAt: "2026-08-26T10:00:00Z" })),
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    return () => call;
+  }
+
+  test("returns every number, across pages", async () => {
+    // Numbers and nothing else — which is why a page of these took 0.66s against
+    // 4.43s for the same page carrying titles, diffs and fifty reviews each.
+    const pages = stubIndex([[9, 8, 7], [6, 5]]);
+    const index = await indexRepoCensus("o/r", "token");
+    expect(index?.numbers).toEqual([9, 8, 7, 6, 5]);
+    expect(pages()).toBe(2);
+  });
+
+  test("a truncated walk returns nothing rather than a prefix", async () => {
+    // The one mistake that loses real history: a partial list of numbers makes
+    // every pull request it did not reach look deleted.
+    stubIndex([[1], [2], [3]].concat(Array.from({ length: MAX_PAGES }, (_, i) => [i + 10])));
+    const index = await indexRepoCensus("o/r", "token");
+    expect(index).toBeNull();
+  });
+
+  test("a missing repository fails rather than reading as empty", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 4999 }, repository: null } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch;
+    await expect(indexRepoCensus("o/r", "token")).rejects.toThrow(/no repository/);
   });
 });

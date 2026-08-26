@@ -1041,6 +1041,55 @@ describe("the census", () => {
     store.close();
   });
 
+  test("a prune drops the pull requests an index no longer lists", async () => {
+    // The only operation that removes history on purpose, and the other half of a
+    // reconciliation: an incremental read may not delete, because it was never
+    // asked about the rows it did not return.
+    const store = await mem();
+    store.writeCensus(
+      census({
+        prs: [censusPr({ number: 1 }), censusPr({ number: 2 }), censusPr({ number: 3 })],
+        reviews: [
+          censusReview({ number: 1, reviewer: "bob" }),
+          censusReview({ number: 2, reviewer: "carol" }),
+        ],
+      }),
+      AT,
+    );
+
+    expect(store.pruneCensus("github", "org/repo", [1, 3])).toBe(1);
+
+    expect(store.censusPrs().map((pr) => pr.number)).toEqual([1, 3]);
+    // Its reviews go with it — they are keyed on the number, and orphans would
+    // keep counting on every profile.
+    expect(store.censusReviews().map((r) => r.reviewer)).toEqual(["bob"]);
+    store.close();
+  });
+
+  test("a prune that would empty a project is refused", async () => {
+    // A walk that returned no numbers is far more likely to be a walk that went
+    // wrong than a project that lost every pull request it ever had.
+    const store = await mem();
+    store.writeCensus(census(), AT);
+    expect(store.pruneCensus("github", "org/repo", [])).toBe(0);
+    expect(store.censusPrs()).toHaveLength(1);
+    store.close();
+  });
+
+  test("a prune leaves other projects alone", async () => {
+    const store = await mem();
+    store.writeCensus(census(), AT);
+    store.writeCensus(
+      census({ repo: "org/other", prs: [censusPr({ repo: "org/other", number: 1 })], reviews: [] }),
+      AT,
+    );
+
+    // Number 1 exists in both projects; pruning one must not touch the other.
+    expect(store.pruneCensus("github", "org/repo", [99])).toBe(1);
+    expect(store.censusPrs().map((pr) => pr.repo)).toEqual(["org/other"]);
+    store.close();
+  });
+
   test("filters narrow the rows", async () => {
     const store = await mem();
     store.writeCensus(

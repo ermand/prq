@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { parseArgs } from "./cli";
 import {
+  narrowToMoved,
   oldestSync,
   performCensus,
   performSync,
   readAll,
+  reconcileAll,
   syncProvider,
   viewersOf,
   type ProviderOutcome,
@@ -327,7 +329,8 @@ describe("parseArgs", () => {
       statePath: "/tmp/a.db",
       port: undefined,
       open: true,
-      full: false,
+      rebuild: false,
+      reconcile: false,
     });
   });
 
@@ -338,17 +341,23 @@ describe("parseArgs", () => {
       statePath: "/tmp/a.db",
       port: undefined,
       open: true,
-      full: false,
+      rebuild: false,
+      reconcile: false,
     });
   });
 
-  test("--full is off unless asked for, and never a positional", () => {
-    // A census reads incrementally by default; the whole walk is the exception
-    // you ask for, which is the opposite of how it behaved before v7.
-    expect(parseArgs(["census"]).full).toBe(false);
-    const full = parseArgs(["census", "--full"]);
-    expect(full.full).toBe(true);
-    expect(full.positional).toEqual(["census"]);
+  test("both census passes are off unless asked for, and never positionals", () => {
+    // A census reads what moved, in the projects that moved. Re-reading a project
+    // whole, and checking what disappeared, are two different favours you ask for
+    // — and neither is what an hourly schedule should be doing.
+    const plain = parseArgs(["census"]);
+    expect(plain.rebuild).toBe(false);
+    expect(plain.reconcile).toBe(false);
+
+    const both = parseArgs(["census", "--reconcile", "--rebuild"]);
+    expect(both.rebuild).toBe(true);
+    expect(both.reconcile).toBe(true);
+    expect(both.positional).toEqual(["census"]);
   });
 
   test("keeps every positional so a subcommand can take arguments", () => {
@@ -409,7 +418,6 @@ describe("parseArgs", () => {
   });
 });
 
-describe("performCensus", () => {
   /**
    * Answers whichever census query arrives: the full walk by `repository`, the
    * incremental read by `search`. Records the search qualifiers so a test can
@@ -451,6 +459,7 @@ describe("performCensus", () => {
     reviews: { nodes: [] },
   });
 
+describe("performCensus", () => {
   test("the first run walks whole, the second reads from its watermark", async () => {
     process.env.GITHUB_TOKEN = "t";
     const store = await mem();
@@ -469,13 +478,13 @@ describe("performCensus", () => {
     store.close();
   });
 
-  test("--full ignores the watermark and walks again", async () => {
+  test("--rebuild ignores the watermark and walks again", async () => {
     process.env.GITHUB_TOKEN = "t";
     const store = await mem();
     const seen = stubCensusFetch(() => [censusNode(1)]);
 
     await performCensus(store, both(repos));
-    const again = await performCensus(store, both(repos), { full: true });
+    const again = await performCensus(store, both(repos), { rebuild: true });
 
     expect(again[0]?.scope).toBe("full");
     expect(seen.queries).toEqual([]);
@@ -522,6 +531,223 @@ describe("performCensus", () => {
     expect(rebuilds).toBe(1);
     // And it did run: the pages read `contributor`, never `census_pr`.
     expect(store.contributors().map((c) => c.username)).toEqual(["alice"]);
+    store.close();
+  });
+});
+
+describe("reconcileAll", () => {
+  test("indexes every project and drops what no longer exists", async () => {
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    // Two pull requests stored, and an index that will only list one of them.
+    stubCensusFetch(() => [censusNode(1), censusNode(2)]);
+    await performCensus(store, both(repos));
+    expect(store.censusPrs()).toHaveLength(2);
+
+    let indexed = 0;
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+      const sent = JSON.parse(init.body) as { query: string };
+      expect(sent.query).toInclude("CensusIndex");
+      indexed += 1;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            repository: {
+              pullRequests: {
+                totalCount: 1,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ number: 1, updatedAt: "2026-01-02T00:00:00Z" }],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const swept = await reconcileAll(store, both(repos));
+
+    // One index walk and nothing else: the sweep never reads a payload, which is
+    // the whole reason it is affordable to run over every project.
+    expect(indexed).toBe(1);
+    expect(swept).toEqual({ indexed: 1, pruned: 1 });
+    expect(store.censusPrs().map((pr) => pr.number)).toEqual([1]);
+    store.close();
+  });
+
+  test("a project with nothing stored is not indexed at all", async () => {
+    // There is nothing to reconcile, and the read that follows walks it whole.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+
+    expect(await reconcileAll(store, both(["org/fresh"]))).toEqual({ indexed: 0, pruned: 0 });
+    expect(called).toBe(false);
+    store.close();
+  });
+
+  test("a failed index walk costs the project nothing", async () => {
+    // Reconciliation is tidiness. A project whose index fails must still be read,
+    // and the read reports its own failure.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    stubCensusFetch(() => [censusNode(1)]);
+    await performCensus(store, both(repos));
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: "Bad credentials" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    expect(await reconcileAll(store, both(repos))).toEqual({ indexed: 0, pruned: 0 });
+    expect(store.censusPrs()).toHaveLength(1);
+    store.close();
+  });
+});
+
+describe("narrowToMoved", () => {
+  /** Answers a probe with the repos named, and counts requests. */
+  function stubProbe(moved: Array<{ repo: string; at: string }>, issueCount?: number): () => number {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            search: {
+              issueCount: issueCount ?? moved.length,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: moved.map((m, i) => ({
+                number: i + 1,
+                updatedAt: m.at,
+                repository: { nameWithOwner: m.repo },
+              })),
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    return () => calls;
+  }
+
+  /** Gives every named project a watermark, as a completed read would. */
+  function trusted(store: Store, repos: string[], watermark: string): void {
+    for (const repo of repos) {
+      store.writeCensus(
+        {
+          provider: "github",
+          repo,
+          prs: [],
+          reviews: [],
+          scope: "full",
+          through: watermark,
+          reviewPrecision: "exact",
+          failed: null,
+          truncated: false,
+        },
+        new Date("2026-08-26T13:30:00.000Z"),
+      );
+    }
+  }
+
+  test("one request rules out every project that has not moved", async () => {
+    // The measurement this exists for: 32 repositories, cost 1, and four of them
+    // named. Twenty-eight requests that do not happen.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/a", "o/b", "o/c"], "2026-08-26T09:00:00.000Z");
+    const calls = stubProbe([{ repo: "o/b", at: "2026-08-26T12:00:00Z" }]);
+
+    const narrowed = await narrowToMoved(store, both(["o/a", "o/b", "o/c"]));
+
+    expect(calls()).toBe(1);
+    expect(narrowed.probed).toBe(true);
+    expect(narrowed.projects.github).toEqual(["o/b"]);
+    expect(narrowed.skipped.sort()).toEqual(["o/a", "o/c"]);
+    store.close();
+  });
+
+  test("a project with no watermark is always read", async () => {
+    // Nothing is trusted about it, so there is nothing to rule out.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/a", "o/b"], "2026-08-26T09:00:00.000Z");
+    stubProbe([]);
+
+    const narrowed = await narrowToMoved(store, both(["o/a", "o/b", "o/new"]));
+
+    expect(narrowed.projects.github).toEqual(["o/new"]);
+    expect(narrowed.skipped.sort()).toEqual(["o/a", "o/b"]);
+    store.close();
+  });
+
+  test("each project is judged against its own watermark, not the shared floor", async () => {
+    // One search takes one floor — the oldest — so a project with a newer
+    // watermark can be named for activity it has already read. That must not
+    // count as movement.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/old"], "2026-08-26T09:00:00.000Z");
+    trusted(store, ["o/new"], "2026-08-26T13:00:00.000Z");
+    stubProbe([
+      { repo: "o/old", at: "2026-08-26T10:00:00Z" },
+      { repo: "o/new", at: "2026-08-26T11:00:00Z" },
+    ]);
+
+    const narrowed = await narrowToMoved(store, both(["o/old", "o/new"]));
+
+    expect(narrowed.projects.github).toEqual(["o/old"]);
+    expect(narrowed.skipped).toEqual(["o/new"]);
+    store.close();
+  });
+
+  test("a probe past the cap rules nothing out", async () => {
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/a", "o/b"], "2026-08-26T09:00:00.000Z");
+    stubProbe([{ repo: "o/a", at: "2026-08-26T12:00:00Z" }], 1001);
+
+    const narrowed = await narrowToMoved(store, both(["o/a", "o/b"]));
+
+    expect(narrowed.probed).toBe(false);
+    expect(narrowed.projects.github).toEqual(["o/a", "o/b"]);
+    expect(narrowed.skipped).toEqual([]);
+    store.close();
+  });
+
+  test("one project is not worth a probe of its own", async () => {
+    // The probe would cost exactly what reading it costs.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/a"], "2026-08-26T09:00:00.000Z");
+    const calls = stubProbe([]);
+
+    const narrowed = await narrowToMoved(store, both(["o/a"]));
+
+    expect(calls()).toBe(0);
+    expect(narrowed.probed).toBe(false);
+    expect(narrowed.projects.github).toEqual(["o/a"]);
+    store.close();
+  });
+
+  test("GitLab passes through untouched", async () => {
+    // No verified one-request probe there, and its census walks whole anyway.
+    process.env.GITHUB_TOKEN = "t";
+    const store = await mem();
+    trusted(store, ["o/a", "o/b"], "2026-08-26T09:00:00.000Z");
+    stubProbe([]);
+
+    const narrowed = await narrowToMoved(store, both(["o/a", "o/b"], ["g/s/p"]));
+
+    expect(narrowed.projects.gitlab).toEqual(["g/s/p"]);
     store.close();
   });
 });

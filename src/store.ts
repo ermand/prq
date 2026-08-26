@@ -1327,6 +1327,42 @@ export class Store {
   }
 
   /**
+   * Drops one project's stored pull requests that a fresh index no longer lists.
+   *
+   * The other half of a reconciliation, and the only operation in the file that
+   * removes history on purpose. An incremental read is forbidden from deleting,
+   * because it was never asked about the rows it did not return — so something
+   * has to be allowed to, and this is it, on the strength of an index walk that
+   * saw every number the project has.
+   *
+   * `keep` must therefore be **complete**. An empty list is refused rather than
+   * obeyed: a walk that returned nothing is far more likely to be a walk that
+   * went wrong than a project that lost every pull request it ever had.
+   *
+   * Returns how many pull requests were removed. Numbers are bound one per
+   * parameter rather than pasted into the statement — they come from a forge.
+   */
+  pruneCensus(provider: Provider, repo: string, keep: number[]): number {
+    if (keep.length === 0) return 0;
+    const holes = keep.map(() => "?").join(", ");
+    const where = `provider = ? AND repo = ? AND number NOT IN (${holes})`;
+    const args = [provider, repo, ...keep.map((number) => String(number))];
+    const run = this.db.transaction(() => {
+      const doomed = this.db
+        .query<
+          { n: number },
+          string[]
+        >(`SELECT count(*) AS n FROM census_pr WHERE ${where}`)
+        .get(...args)!.n;
+      if (doomed === 0) return 0;
+      this.db.query(`DELETE FROM census_review WHERE ${where}`).run(...args);
+      this.db.query(`DELETE FROM census_pr WHERE ${where}`).run(...args);
+      return doomed;
+    });
+    return run();
+  }
+
+  /**
    * Census rows, ordered by project and number.
    *
    * Rows that cannot be a `CensusPr` are dropped rather than repaired: the same

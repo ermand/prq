@@ -12,7 +12,7 @@
 import type { CensusClient } from "./census";
 import { diff, type Change } from "./changes";
 import { sanitize, type Provider, type PullRequest } from "./domain";
-import { github, githubCensus } from "./github";
+import { github, githubCensus, githubToken, indexRepoCensus, probeMoved } from "./github";
 import { gitlab, gitlabCensus } from "./gitlab";
 import type { ProviderClient } from "./providers";
 import type { Store, SyncRecord } from "./store";
@@ -230,17 +230,151 @@ const CENSUS_CLIENTS: Record<Provider, CensusClient> = {
   gitlab: gitlabCensus,
 };
 
+/**
+ * Indexes every project and drops the stored pull requests they no longer list.
+ *
+ * A sweep of its own rather than a step inside a read, and the separation is the
+ * whole trick: this answers *"what still exists"* while the probe below answers
+ * *"what moved"*. They are different questions with different answers, so running
+ * them separately means a reconciliation still checks all 34 projects while only
+ * the ones that actually moved get read.
+ *
+ * Cheap because it asks for nothing it does not need. An index page carries
+ * numbers and instants — 0.66s measured — against 4.43s for the same page
+ * carrying titles, diff stats and fifty reviews each. Re-downloading the payload
+ * of a pull request that was merged eight months ago tells you nothing you did
+ * not already store.
+ *
+ * GitHub only, and not for want of trying: this is the pass that *removes*
+ * history, so it needs a complete list of numbers, and GitLab's equivalent index
+ * has not been verified. A GitLab project is read whole whenever it has no
+ * watermark, which reconciles it by replacement.
+ *
+ * Failures are swallowed per project on purpose. Reconciliation is tidiness — it
+ * drops rows for pull requests that no longer exist — so a project whose index
+ * walk fails must not lose the read that follows it.
+ */
+export async function reconcileAll(
+  store: Store,
+  projects: Record<Provider, string[]>,
+  signal?: AbortSignal,
+  onPruned?: (repo: string, pruned: number) => void,
+): Promise<{ indexed: number; pruned: number }> {
+  const stored = new Set(
+    store.censusPrs({ provider: "github" }).map((pr) => pr.repo),
+  );
+  let indexed = 0;
+  let pruned = 0;
+  for (const repo of projects.github ?? []) {
+    signal?.throwIfAborted();
+    // Nothing stored means nothing to reconcile, and the read that follows will
+    // walk the project whole anyway.
+    if (!stored.has(repo)) continue;
+    try {
+      const index = await indexRepoCensus(repo, await githubToken(), signal);
+      // A truncated index is refused rather than trusted: a partial list of
+      // numbers would make every pull request it did not reach look deleted.
+      if (index === null) continue;
+      indexed += 1;
+      const gone = store.pruneCensus("github", repo, index.numbers);
+      pruned += gone;
+      if (gone > 0) onPruned?.(repo, gone);
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
+      // Reported by the read that follows, which will hit the same wall.
+    }
+  }
+  return { indexed, pruned };
+}
+
+/** What one probe decided, for the caller that has to report it. */
+export interface Narrowed {
+  /** The projects worth reading, in the shape `performCensus` takes. */
+  projects: Record<Provider, string[]>;
+  /** Projects the probe ruled out — requests that will not happen. */
+  skipped: string[];
+  /** False when no probe was possible, so nothing was ruled out. */
+  probed: boolean;
+}
+
+/**
+ * Asks one question of the whole fleet — "which of you has anything newer?" —
+ * and returns only the projects worth reading.
+ *
+ * **Cost 1 and about two seconds for 32 repositories**, measured, against one
+ * request per project without it. On the driver's fleet at a two-hour floor it
+ * named 4 of 32, so 28 projects' worth of requests never happened. This is the
+ * answer to the obvious objection to an incremental census: it still had to ask
+ * every project whether anything had changed, and most of them had nothing to
+ * say because their pull requests were merged and finished months ago.
+ *
+ * Three rules keep it honest:
+ *
+ * - **A project with no watermark is always read.** Nothing is trusted about it,
+ *   so there is nothing to rule out.
+ * - **Each project is compared against its own watermark**, not the shared floor
+ *   the probe had to use, which is the whole reason the probe reports the newest
+ *   instant per project rather than a bare set of names.
+ * - **A probe that cannot see everything rules nothing out.** Past the search cap
+ *   it reports `complete: false` and every project is read.
+ *
+ * GitLab is passed through untouched: it has no equivalent one-request probe that
+ * has been verified, and its census walks whole regardless.
+ */
+export async function narrowToMoved(
+  store: Store,
+  projects: Record<Provider, string[]>,
+  signal?: AbortSignal,
+): Promise<Narrowed> {
+  const watermarks: Record<string, string | null> = {};
+  for (const run of store.censusRuns()) {
+    watermarks[`${run.provider}:${run.repo}`] = run.watermark;
+  }
+
+  const github = projects.github ?? [];
+  const trusted = github.filter((repo) => watermarks[`github:${repo}`] != null);
+  const untrusted = github.filter((repo) => watermarks[`github:${repo}`] == null);
+  const result: Narrowed = {
+    projects: { github, gitlab: projects.gitlab ?? [] },
+    skipped: [],
+    probed: false,
+  };
+  // One project to rule out is not worth a request of its own to rule it out
+  // with: the probe would cost exactly what reading it costs.
+  if (trusted.length < 2) return result;
+
+  // The oldest watermark among them, because one search takes one floor. A
+  // project whose own watermark is newer may come back named when it has nothing
+  // new *for itself*; the per-project comparison below is what catches that.
+  const floor = trusted
+    .map((repo) => watermarks[`github:${repo}`]!)
+    .reduce((oldest, at) => (at < oldest ? at : oldest));
+  const moved = await probeMoved(trusted, await githubToken(), floor, signal);
+  if (!moved.complete) return result;
+
+  const worth = trusted.filter((repo) => {
+    const latest = moved.latest[repo];
+    return latest !== undefined && latest > watermarks[`github:${repo}`]!;
+  });
+  return {
+    projects: { github: [...untrusted, ...worth], gitlab: projects.gitlab ?? [] },
+    skipped: trusted.filter((repo) => !worth.includes(repo)),
+    probed: true,
+  };
+}
+
 export interface CensusOptions {
   onProgress?: (progress: CensusProgress) => void;
   signal?: AbortSignal;
   /**
-   * Ignore every watermark and read each project whole.
+   * Ignore every watermark and re-read each project whole, payloads and all.
    *
-   * The reconciliation pass, and the only thing that removes a pull request an
-   * incremental read cannot see is gone. Also the way out of a suspect history:
-   * an incremental census can only ever add to what is already stored.
+   * The escape hatch, not the routine pass: it re-downloads pull requests that
+   * were merged months ago and cannot have changed. Reach for it when the stored
+   * history is *wrong*, not when it might be incomplete — `reconcileAll` answers
+   * that far more cheaply.
    */
-  full?: boolean;
+  rebuild?: boolean;
 }
 
 /**
@@ -252,16 +386,21 @@ export interface CensusOptions {
  *
  * Incremental by default, from the watermark each project's last good read left
  * behind. A project with no watermark — never censused, or last censused by a
- * build before v7 — is read whole, and so is every project when `full` is set.
- * The provider decides whether it can honour the watermark at all and says so in
+ * build before v7 — is read whole, and so is every project under `rebuild`. The
+ * provider decides whether it can honour the watermark at all and says so in
  * `scope`; the store then merges or replaces accordingly.
+ *
+ * Reconciliation is not here: `reconcileAll` above is a sweep of its own, run
+ * before a census rather than inside it, because "what still exists" and "what
+ * moved" are different questions and answering them separately is what lets a
+ * reconciliation check every project while reading only the ones that moved.
  */
 export async function performCensus(
   store: Store,
   projects: Record<Provider, string[]>,
   options: CensusOptions = {},
 ): Promise<CensusProgress[]> {
-  const { onProgress, signal, full = false } = options;
+  const { onProgress, signal, rebuild = false } = options;
   const queue = PROVIDER_ORDER.flatMap((provider) =>
     (projects[provider] ?? []).map((repo) => ({ provider, repo })),
   );
@@ -276,7 +415,7 @@ export async function performCensus(
   try {
     for (const [i, { provider, repo }] of queue.entries()) {
       signal?.throwIfAborted();
-      const since = full ? null : (watermarks[`${provider}:${repo}`] ?? null);
+      const since = rebuild ? null : (watermarks[`${provider}:${repo}`] ?? null);
       let progress: CensusProgress;
       try {
         const census = await CENSUS_CLIENTS[provider].censusRepo(repo, since, signal);

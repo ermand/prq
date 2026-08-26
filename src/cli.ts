@@ -15,10 +15,11 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { configPath, EXAMPLE_CONFIG, loadConfig } from "./config";
 import {
+  narrowToMoved,
   oldestSync,
-  performCensus,
   performSync,
   readAll,
+  reconcileAll,
   viewersOf,
 } from "./engine";
 import { DUTY_BUDGET_MS, WINDOW_MS } from "./pace";
@@ -35,13 +36,22 @@ export function parseArgs(argv: string[]): {
   statePath: string | undefined;
   port: number | undefined;
   open: boolean;
-  /** `prq census --full`: ignore every watermark and re-read each project whole. */
-  full: boolean;
+  /**
+   * `prq census --rebuild`: re-read every project whole, payloads and all.
+   * The escape hatch for a history you distrust, not the routine pass.
+   */
+  rebuild: boolean;
+  /**
+   * `prq census --reconcile`: index each project first and drop what has gone.
+   * Cheap, because an index page carries numbers rather than payloads.
+   */
+  reconcile: boolean;
 } {
   let statePath: string | undefined;
   let port: number | undefined;
   let open = true;
-  let full = false;
+  let rebuild = false;
+  let reconcile = false;
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -69,15 +79,19 @@ export function parseArgs(argv: string[]): {
       open = false;
       continue;
     }
-    if (arg === "--full") {
-      full = true;
+    if (arg === "--rebuild") {
+      rebuild = true;
+      continue;
+    }
+    if (arg === "--reconcile") {
+      reconcile = true;
       continue;
     }
     // Read positionally, the subcommand was invisible behind a preceding flag:
     // `prq --state x sync` silently opened the dashboard instead of syncing.
     if (!arg.startsWith("-")) positional.push(arg);
   }
-  return { command: positional[0], positional, statePath, port, open, full };
+  return { command: positional[0], positional, statePath, port, open, rebuild, reconcile };
 }
 
 /**
@@ -280,7 +294,8 @@ class SilentFailure extends Error {}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const { command, positional, statePath: override, port, open, full } = parseArgs(args);
+  const { command, positional, statePath: override, port, open, rebuild, reconcile } =
+    parseArgs(args);
 
   if (args.includes("--help") || args.includes("-h")) {
     let effective = storePath();
@@ -295,14 +310,15 @@ async function main(): Promise<void> {
         "  prq            open the dashboard on the last synced state\n" +
         "  prq web        open the same board in a browser\n" +
         "  prq sync       sync every configured provider, then report what changed\n" +
-        "  prq census     queue every project, then read what moved since last time\n" +
+        "  prq census     read what moved, in the projects that moved at all\n" +
         "  prq drain      work through the queue and exit — what a schedule runs\n" +
         "  prq queue      what is outstanding, and how paced the last minute was\n" +
         "  prq init       write an example config\n" +
         "  --state <path> use this state database instead of the configured one\n" +
         "  --port <n>     port for `web` (default 4177)\n" +
         "  --no-open      do not launch a browser for `web`\n" +
-        "  --full         for `census`: re-read every project whole, ignoring watermarks\n" +
+        "  --reconcile    for `census`: also drop pull requests that no longer exist\n" +
+        "  --rebuild      for `census`: re-read every project whole, payloads and all\n" +
         `\nconfig: ${configPath()}\nstate:  ${effective}\n`,
     );
     return;
@@ -381,7 +397,32 @@ async function main(): Promise<void> {
       // store, and a census reading the file would silently skip a project the
       // driver had just added and censused nothing for.
       if (command === "census") {
-        const added = enqueueCensus(store, tracking.projects, new Date(), full);
+        // The sweep comes first and covers **every** project, because "what still
+        // exists" is a different question from "what moved" — an index page is
+        // numbers and instants, 0.66s against 4.43s for the same page of payloads.
+        if (reconcile) {
+          const swept = await reconcileAll(store, tracking.projects, undefined, (repo, gone) => {
+            process.stdout.write(`${repo} — ${gone} pull request(s) no longer exist\n`);
+          });
+          process.stdout.write(
+            `indexed ${swept.indexed} project(s), dropped ${swept.pruned} row(s)\n`,
+          );
+        }
+
+        // Then one request for the whole fleet, before any of it is queued: a
+        // project whose pull requests were all merged months ago has nothing to
+        // say, and asking it anyway is the waste this exists to remove. A rebuild
+        // skips the probe — it is re-reading everything by definition.
+        const narrowed = rebuild
+          ? null
+          : await narrowToMoved(store, tracking.projects).catch(() => null);
+        const worth = narrowed?.projects ?? tracking.projects;
+        if (narrowed !== null && narrowed.skipped.length > 0) {
+          process.stdout.write(
+            `${narrowed.skipped.length} project(s) unchanged, not queued\n`,
+          );
+        }
+        const added = enqueueCensus(store, worth, new Date(), rebuild);
         const outstanding = store.jobs().length;
         if (outstanding > added) {
           process.stdout.write(`${outstanding - added} project(s) were already queued\n`);

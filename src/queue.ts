@@ -120,7 +120,7 @@ export async function drain(
       const [progress] = await performCensus(store, only, {
         onProgress,
         signal,
-        full: job.whole,
+        rebuild: job.whole,
       });
       if (progress !== undefined) outcome.done.push(progress);
       store.finishJob(job.id);

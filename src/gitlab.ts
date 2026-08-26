@@ -650,11 +650,25 @@ export const gitlab: ProviderClient = {
  * expose `closedAt` on a merge request, and it is populated on closed MRs (iid
  * 320: closedAt 2026-04-22T12:38:14Z). Selecting it beats deriving the date from
  * `updatedAt`, which drifts forward every time somebody comments on a closed MR.
+ *
+ * **`sort: UPDATED_DESC` with `updatedAfter` is what makes GitLab incremental**,
+ * and it is here rather than in ticket 0028 for one reason: it could not be
+ * verified then, because the driver's credential had expired. Measured
+ * authenticated on 2026-08-26 against the same 329-MR project — `updatedAfter`
+ * filters (329 → 60 → 0 as the floor moved forward), the sort orders by update
+ * rather than creation, and the whole selection scores **71 of the 250
+ * complexity ceiling** with the filter and the sort added. `updatedAfter: null`
+ * is simply no filter, so the same query serves a whole walk.
+ *
+ * `queryComplexity` is selected because it is free and it is the only pre-execution
+ * cost signal either forge gives: it turns "is this query near the ceiling" from a
+ * guess into a number on every response.
  */
 const CENSUS_QUERY = `
-query Census($path: ID!, $first: Int!, $after: String) {
+query Census($path: ID!, $first: Int!, $after: String, $since: Time) {
+  queryComplexity { limit score }
   project(fullPath: $path) {
-    mergeRequests(state: all, first: $first, after: $after) {
+    mergeRequests(state: all, first: $first, after: $after, sort: UPDATED_DESC, updatedAfter: $since) {
       count
       pageInfo { hasNextPage endCursor }
       nodes {
@@ -763,29 +777,33 @@ function censusPrOf(repo: string, mr: RawCensusMr): CensusPr {
 
 export const gitlabCensus: CensusClient = {
   /**
-   * Always walks the project whole, and says so.
+   * Reads one project incrementally when it has a watermark to read from, and
+   * wholly when it does not.
    *
-   * `since` is accepted and **ignored**, which is a decision rather than an
-   * omission (ticket 0028). This connection is ordered `created_at DESC` — the
-   * highest iid arrives first, verified live — so the only early stop available
-   * cuts on creation, and "merge requests *created* since X" is not "merge
-   * requests that *moved* since X". Merged into stored history as a delta it
-   * would silently stop revisiting old merge requests, and the review counts the
-   * people pages are built on would drift down for ever.
+   * This was ignored until 2026-08-26, and the reason is worth keeping: the sound
+   * filter is `updatedAfter` with `sort: UPDATED_DESC`, and it could not be
+   * *verified* while the driver's glab credential was expired. Shipping an
+   * unverified early stop would have risked the one failure that hides: the
+   * connection defaults to creation order, so cutting on it means "created since
+   * X" rather than "moved since X", which silently stops revisiting old merge
+   * requests and drifts every review count downward for ever.
    *
-   * The sound version is `updatedAfter:` with `sort: UPDATED_DESC`, which GitLab
-   * does offer. It is not here because it cannot be verified: the driver's glab
-   * credential expired on 2026-08-21 and `glab auth login` is interactive. Until
-   * then a GitLab project costs its ~6 pages, which is what the map already says
-   * about closing 0025's unauthenticated measurements.
+   * Verified authenticated, on the driver's 329-merge-request project: the filter
+   * narrows (329 → 60 → 0 as the floor moves forward), the sort orders by update,
+   * and the whole selection scores 71 against the 250 complexity ceiling. So the
+   * one-sided miss is gone, and a project that has not moved now costs one small
+   * request instead of ~6 pages of merge requests that were merged months ago.
    */
-  async censusRepo(repo, _since, signal): Promise<RepoCensus> {
+  async censusRepo(repo, since, signal): Promise<RepoCensus> {
     // The scan's token path, including the OAuth staleness check, for a sharper
-    // reason than the scan has: a census is ~6 pages at ~2.6s each against the
-    // configured projects, and glab's OAuth token lives two hours, so a token
-    // that lapses mid-walk abandons a multi-minute walk with a bare 401.
+    // reason than the scan has: a cold census is pages of merge requests at ~2.6s
+    // each, and glab's OAuth token lives two hours, so a token that lapses
+    // mid-walk abandons a multi-page walk with a bare 401.
     const token = await gitlab.token();
     const startedAt = Date.now();
+    // Canonicalised before it reaches the API: GitLab returns offsets rather than
+    // always `Z`, and a watermark is caller-supplied.
+    const floor = since === null || since === "" ? null : canonicalTime(since);
 
     const prs: CensusPr[] = [];
     const reviews: CensusReview[] = [];
@@ -811,8 +829,8 @@ export const gitlabCensus: CensusClient = {
         const data: CensusData = await graphql<CensusData>(
           token,
           CENSUS_QUERY,
-          { path: repo, first: CENSUS_PAGE, after },
-          "census",
+          { path: repo, first: CENSUS_PAGE, after, since: floor },
+          floor === null ? "census" : "census-since",
           signal,
         );
         const connection = data.project?.mergeRequests;
@@ -853,12 +871,10 @@ export const gitlabCensus: CensusClient = {
       // a half-walked project must not read as a complete one.
       prs: failed === null ? prs : [],
       reviews: failed === null ? reviews : [],
-      // Always whole, so the store may replace: a merge request that has gone is
-      // one this walk did not return.
-      scope: "full",
-      // A watermark is still recorded on success, because a whole walk does earn
-      // one — it is simply never used to bound the next walk here. It costs
-      // nothing and it means the column means the same thing for both providers.
+      // `full` only when the walk was unbounded. A bounded one was never asked
+      // about the merge requests that did not move, so it may not be replaced
+      // over them — the store merges it instead.
+      scope: floor === null ? "full" : "incremental",
       through:
         failed === null && !truncated
           ? new Date(startedAt - WATERMARK_MARGIN_MS).toISOString()

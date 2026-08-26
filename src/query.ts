@@ -184,6 +184,85 @@ export function buildCensusSearch(repo: string, since: string): string {
 }
 
 /**
+ * The change probe: which of many projects have moved, in **one** request.
+ *
+ * The thing it deliberately does not fetch is the point of it. Nothing but a
+ * number, an instant and a repository name — no title, no author, no reviews —
+ * because its only job is to rule projects *out*. Measured live over the
+ * driver's 32 tracked repositories: **cost 1, 1.97s**, and against a two-hour
+ * floor it named 4 projects out of 32. The 28 it did not name are 28 requests
+ * that never have to happen.
+ *
+ * It never advances a watermark, and that is load-bearing rather than cautious.
+ * The search index is eventually consistent, so a pull request updated seconds
+ * ago may not be in it yet; if a probe that missed one were allowed to move the
+ * floor, that pull request would be skipped for ever. A project is only ever
+ * trusted forward by a read that actually looked at it.
+ */
+export const CENSUS_PROBE_QUERY = `
+query CensusProbe($q: String!, $first: Int!, $after: String) {
+  rateLimit { cost remaining }
+  search(query: $q, type: ISSUE, first: $first, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { number updatedAt repository { nameWithOwner } } }
+  }
+}`;
+
+/**
+ * The index walk: every pull request number one project has, and when each last
+ * moved. No payload at all.
+ *
+ * This is what makes reconciliation cheap. A full payload page carries 5,100
+ * declared nodes and took **4.43s**; this page carries 100 and took **0.66s**,
+ * for the same one point — measured back to back on a 336-pull-request project.
+ * Since the only thing reconciliation needs is *which numbers still exist*,
+ * re-downloading the title, the diff stats and fifty reviews of a pull request
+ * that was merged eight months ago buys nothing.
+ */
+export const CENSUS_INDEX_QUERY = `
+query CensusIndex($owner: String!, $name: String!, $first: Int!, $after: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $first, after: $after, states: [OPEN, CLOSED, MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes { number updatedAt }
+    }
+  }
+}`;
+
+/**
+ * The probe's search across every project that shares a floor.
+ *
+ * One `repo:` qualifier each, exactly as `buildSearchQuery` does for the scan —
+ * 32 of them measured at 973 characters, well inside what search accepts. Every
+ * path is validated because each one is interpolated into a query, and an
+ * unvalidated one could carry a qualifier of its own.
+ */
+export function buildCensusProbe(repos: string[], since: string): string {
+  if (repos.length === 0) throw new Error("no projects to probe");
+  const bad = repos.filter((repo) => !isValidRepo(repo));
+  if (bad.length > 0) {
+    throw new Error(`not owner/name: ${bad.map((r) => JSON.stringify(r)).join(", ")}`);
+  }
+  if (!INSTANT.test(since)) throw new Error(`not an instant: ${JSON.stringify(since)}`);
+  return `${repos.map((repo) => `repo:${repo}`).join(" ")} is:pr updated:>=${since}`;
+}
+
+/**
+ * The probe's and the index walk's declared cost.
+ *
+ * One connection each — the outer `search` or `pullRequests`, with nothing nested
+ * inside — so **one point**, whatever the page size. Measured 1 for both, against
+ * 1 for a full page: the saving these two buy is response time, which is the
+ * limit that actually bites, not points.
+ */
+export function thinCost(): number {
+  return pointCost(1);
+}
+
+/**
  * `CENSUS_QUERY`'s declared cost at a given page size.
  *
  * `pullRequests` is one request; the nested `reviews` connection costs one per

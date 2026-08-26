@@ -85,7 +85,7 @@ After `bun unlink` your shell may still run the old path from its command hash, 
 prq              # open the dashboard in the terminal
 prq web          # open the same board in a browser
 prq sync         # sync now, then report what changed
-prq census       # read what moved since the last census
+prq census       # read what moved, in the projects that moved
 ```
 
 Without installing, the same from inside the checkout:
@@ -207,38 +207,54 @@ belonging to somebody else.
 
 The census is the other axis — every pull request in every configured project,
 whatever its state and whoever opened it, kept durably. The first census of a
-project reads all of it; every census after that reads only what moved:
+project reads all of it. After that, prq will not fetch a pull request it has
+already stored unless that pull request has actually changed — and it will not
+even ask a project that has not changed at all:
 
 ```bash
-prq census          # what moved since the last census
-prq census --full   # re-read every project whole
+prq census              # read what moved, in the projects that moved
+prq census --reconcile  # also find out what has been deleted
+prq census --rebuild    # re-read everything, payloads and all
 ```
 
-Measured here across 34 tracked projects, 2486 pull requests and 3671 review
+Measured across 34 tracked projects holding 2487 pull requests and 3671 review
 acts:
 
-| | Requests | Points | Time on the forge | Wall | Pull requests read |
-| --- | --- | --- | --- | --- | --- |
-| Cold, nothing trusted yet | 44 | 42 | 124.8s | 3m39s | 2486 |
-| Straight after | 34 | 32 | **19.9s** | **25.1s** | **4** |
+| | Requests | Points | Time on the forge | Wall |
+| --- | --- | --- | --- | --- |
+| **`prq census`** | **3** | **1** | **1.33s** | **2.0s** |
+| `--reconcile` | 43 | 41 | 21.0s | 23.2s |
+| `--rebuild` | 44 | 42 | 124.8s | 3m39s |
+| Cold, nothing stored | 44 | 42 | 124.8s | 3m39s |
 
-On one 336-pull-request project alone: the first read took 19.7s over 4 requests,
-the next took **0.68s in one request at one rate-limit point**, and a 26-day
-catch-up in between took 9.5s for 170 pull requests and 564 review acts.
+The routine pass is three requests because of one of them: a single search across
+every project at once, asking which have anything newer than prq last read. At a
+two-hour floor, 4 of 32 projects had moved; the other 28 are 28 requests that
+never happen. Asking a project whose pull requests were all merged and finished
+months ago is exactly the waste this avoids.
 
-Note what barely moved: **42 points to 32**. Points were never the constraint — the
-saving is in time spent on the forge, which is what the limit that actually bites
-is measured in. Note also that the cold run is *slower* in wall time than it used
-to be, which is deliberate; see
+Note what barely moved between the passes: **42 points against 1**. Points were
+never the constraint — the saving is time spent on the forge, which is what the
+limit that actually bites is measured in. Note also that a cold run is *slower*
+in wall time than it used to be, which is deliberate; see
 [Pacing, and the queue behind it](#pacing-and-the-queue-behind-it).
 
-How it stays honest is worth knowing, because it decides when you need `--full`:
+How it stays honest is worth knowing, because it decides which pass you want:
 
 - An incremental read **merges**; only a full one **replaces**. A search for what
   moved was never asked about anything else, so it cannot tell a pull request
-  that has been quiet from one that has been deleted. `--full` is the
-  reconciliation pass that drops rows for pull requests that are gone — squashed
-  history, a transferred repo, a deleted fork.
+  that has been quiet from one that has been deleted.
+- **`--reconcile` is the cheap way to find the deletions.** It walks each project
+  for numbers and instants only — no titles, no diffs, no reviews — which is
+  0.66s a page against 4.43s for the same page carrying payloads. Then it drops
+  the stored rows the forge no longer lists. Use it occasionally; a deleted pull
+  request is rare.
+- **`--rebuild` re-downloads everything**, including pull requests merged eight
+  months ago that cannot have changed. It is the escape hatch for a history you
+  distrust, not a routine pass.
+- The probe never moves a watermark, only a real read does. The search index is
+  eventually consistent, so a probe that misses a just-updated pull request costs
+  one extra pass rather than losing the row for ever.
 - The floor is set five minutes behind the previous read, so the boundary is
   deliberately re-read. A burst of comment-reviews coalesces into a single
   `updated_at`, leaving trailing acts up to six seconds past it, and a floor set
@@ -247,14 +263,23 @@ How it stays honest is worth knowing, because it decides when you need `--full`:
 - A failed or truncated project keeps its rows, its age **and** its floor, and
   only the attempt is recorded — for the same reason a partial scan is never
   committed.
-- **GitLab always walks whole**, and that is deliberate. Its merge-request
-  connection is ordered by creation, so the only early stop available would miss
-  edits to old merge requests and silently undercount reviews for ever. The sound
-  version needs a live credential to verify.
+- **GitLab is incremental too, as of 2026-08-26.** It filters on `updatedAfter`
+  with `sort: UPDATED_DESC`, which was refused until it could be verified against
+  a live credential — cutting on creation order instead would silently stop
+  revisiting old merge requests and drift every review count downward. It has no
+  fleet probe, so its projects are each asked; that is one small request apiece
+  rather than re-reading every merge request they hold.
 
 It writes its own tables. A census never touches the board's rows, and a sync
 never touches the census — one is fast, ego-scoped and destructive, the other is
 slow, repo-wide and accumulative.
+
+**The sync needs none of this, and cannot use it.** Its scan is `is:pr is:open`,
+so it has never fetched a merged pull request in the first place — a merged one
+leaves the set, which is precisely how `left` is detected. It cannot be narrowed
+to "what changed" either: the board reports what *disappeared*, and an
+updated-since filter cannot tell "did not move" from "gone". It costs 2 requests
+and 4 points per provider.
 
 ### When a forge says no
 
@@ -301,7 +326,7 @@ being throttled, and it is paid once per project rather than on every run.
 Work is queued so it survives being interrupted:
 
 ```bash
-prq census   # queue every tracked project, then work through the queue
+prq census   # probe, queue what moved, then work through the queue
 prq drain    # work through the queue and exit — what a schedule runs
 prq queue    # what is outstanding, and how much of the minute has been spent
 ```
@@ -479,8 +504,9 @@ affordable because the list is explicit and small.
 ## Other commands
 
 ```bash
-prq census                                 # read what moved since the last census
-prq census --full                          # re-read every project whole
+prq census                                 # read what moved, in the projects that moved
+prq census --reconcile                     # also drop what no longer exists
+prq census --rebuild                       # re-read every project whole
 prq drain                                  # work through the queue and exit
 prq queue                                  # what is outstanding, and the last minute's pace
 bun run census / drain / queue             # the same three from inside the checkout
@@ -517,8 +543,8 @@ OpenTUI's native core, not the application.
 | `src/insights.ts` | every figure on the dashboards, pure and clock-injected |
 | `src/tracking.ts` | config seeds the store once, then the store is the truth |
 | `src/providers.ts` | the seam: one operation, two implementations |
-| `src/query.ts` | the GraphQL for a GitHub scan and census |
-| `src/github.ts` | GitHub — two searches unioned, plus the census walk |
+| `src/query.ts` | the GraphQL for a GitHub scan, census, change probe and index |
+| `src/github.ts` | GitHub — two searches unioned, the census, the probe, the index |
 | `src/gitlab.ts` | GitLab — one query, then a local involvement filter |
 | `src/traffic.ts` | what every forge request said: the seam the request log hangs on |
 | `src/throttle.ts` | what a failure *is*, and whether to wait, ask for less, or stop |

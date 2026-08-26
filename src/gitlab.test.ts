@@ -677,17 +677,23 @@ interface CensusPage {
  * looks like — the condition `MAX_PAGES` exists to stop.
  */
 function serveCensus(pages: CensusPage[]) {
-  const seen: Array<{ path: unknown; after: unknown; authorization: unknown }> = [];
+  const seen: Array<{
+    path: unknown;
+    after: unknown;
+    since: unknown;
+    authorization: unknown;
+  }> = [];
   globalThis.fetch = (async (
     _url: unknown,
     init: { body: string; headers: Record<string, string> },
   ) => {
     const { variables } = JSON.parse(init.body) as {
-      variables: { path: unknown; after: unknown };
+      variables: { path: unknown; after: unknown; since?: unknown };
     };
     seen.push({
       path: variables.path,
       after: variables.after,
+      since: variables.since ?? null,
       authorization: init.headers.authorization,
     });
     const page = pages[Math.min(seen.length - 1, pages.length - 1)]!;
@@ -763,28 +769,35 @@ describe("the census walk", () => {
     expect(census.failed).toBeNull();
   });
 
-  test("a watermark is accepted and ignored, and the walk says so", async () => {
-    // Deliberate (ticket 0028). This connection is created_at DESC, so the only
-    // early stop available cuts on creation — and "created since X" is not
-    // "moved since X". Merged as a delta it would stop revisiting old merge
-    // requests for ever, so GitLab walks whole until `updatedAfter:` can be
-    // verified against a live credential.
+  test("a watermark becomes an updatedAfter filter, and the walk says so", async () => {
+    // Verified authenticated on 2026-08-26, which is what unblocked this: the
+    // filter narrows (329 → 60 → 0 as the floor moves), `sort: UPDATED_DESC`
+    // orders by update rather than creation, and the whole selection scores 71
+    // against the 250 complexity ceiling. Before that it was refused as
+    // unverifiable, because cutting on creation order silently stops revisiting
+    // old merge requests.
     process.env.GITLAB_TOKEN = "t";
     const seen = serveCensus([
-      {
-        nodes: [
-          censusNode({ iid: "3", createdAt: "2026-06-03T00:00:00Z" }),
-          censusNode({ iid: "2", createdAt: "2026-06-02T00:00:00Z" }),
-          censusNode({ iid: "1", createdAt: "2026-05-01T00:00:00Z" }),
-        ],
-      },
+      { nodes: [censusNode({ iid: "3" }), censusNode({ iid: "2" })] },
     ]);
 
     const census = await gitlabCensus.censusRepo("g/s/p", "2026-06-02T00:00:00Z");
 
-    expect(census.prs.map((p) => p.number)).toEqual([3, 2, 1]);
+    expect(seen.map((r) => r.since)).toEqual(["2026-06-02T00:00:00.000Z"]);
+    expect(census.prs.map((p) => p.number)).toEqual([3, 2]);
+    // Merged, never replaced: this read was not asked about the merge requests
+    // that did not move.
+    expect(census.scope).toBe("incremental");
+  });
+
+  test("no watermark means no filter, and a whole walk", async () => {
+    process.env.GITLAB_TOKEN = "t";
+    const seen = serveCensus([{ nodes: [censusNode()] }]);
+
+    const census = await gitlabCensus.censusRepo("g/s/p", null);
+
+    expect(seen.map((r) => r.since)).toEqual([null]);
     expect(census.scope).toBe("full");
-    expect(seen).toHaveLength(1);
   });
 
   test("a whole walk still earns a watermark", async () => {

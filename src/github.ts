@@ -31,9 +31,12 @@ import {
   type RepoCensus,
 } from "./census";
 import {
+  buildCensusProbe,
   buildCensusSearch,
   buildSearchQuery,
   CENSUS_QUERY,
+  CENSUS_INDEX_QUERY,
+  CENSUS_PROBE_QUERY,
   CENSUS_SEARCH_QUERY,
   censusCost,
   isValidRepo,
@@ -41,6 +44,7 @@ import {
   SCAN_FILTERS,
   SCAN_QUERY,
   splitRepo,
+  thinCost,
   type ScanFilter,
 } from "./query";
 import { pace } from "./pace";
@@ -488,6 +492,30 @@ interface CensusSearchResponse {
   };
 }
 
+interface CensusProbeResponse {
+  rateLimit: { cost: number; remaining: number } | null;
+  search: {
+    issueCount: number;
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    nodes?: Array<{
+      number?: number;
+      updatedAt?: string | null;
+      repository?: { nameWithOwner?: string | null } | null;
+    } | null> | null;
+  };
+}
+
+interface CensusIndexResponse {
+  rateLimit: { cost: number; remaining: number } | null;
+  repository: {
+    pullRequests: {
+      totalCount: number;
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes?: Array<{ number?: number; updatedAt?: string | null } | null> | null;
+    };
+  } | null;
+}
+
 function toCensusPr(repo: string, node: RawCensusPr): CensusPr {
   const state = toPrState(node.state);
   return {
@@ -753,6 +781,130 @@ export async function readRepoCensus(
   } catch (error) {
     return refused(repo, error instanceof Error ? error.message : String(error));
   }
+}
+
+/** What one project's index walk found, or null when it could not be trusted. */
+export interface RepoIndex {
+  repo: string;
+  /** Every pull request number the project has, in the order the walk saw them. */
+  numbers: number[];
+}
+
+/**
+ * Every pull request number one project has, and nothing else.
+ *
+ * The cheap half of a reconciliation: knowing which numbers still exist is the
+ * one thing a watermark-bounded read cannot tell you, and it is also the one
+ * thing that does not need a payload. Measured at **0.66s per page against
+ * 4.43s** for the same page carrying titles, diff stats and fifty reviews each.
+ *
+ * Returns null rather than a prefix when the walk hits the paging ceiling: a
+ * partial list of numbers would make every unlisted pull request look deleted,
+ * which is the one mistake that loses real history.
+ */
+export async function indexRepoCensus(
+  repo: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<RepoIndex | null> {
+  const { owner, name } = splitRepo(repo);
+  const numbers: number[] = [];
+  let after: string | null = null;
+  let size = CENSUS_PAGE_SIZE;
+
+  for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
+    signal?.throwIfAborted();
+    const thinned: { page: CensusIndexResponse; first: number } = await thinning(size, (first) =>
+      post<CensusIndexResponse>(
+        token,
+        CENSUS_INDEX_QUERY,
+        { owner, name, first, after },
+        { name: "census-index", cost: thinCost() },
+        signal,
+      ),
+    );
+    size = thinned.first;
+    const connection = thinned.page.repository?.pullRequests;
+    if (!connection) {
+      throw new GitHubError(
+        `GitHub returned no repository — ${repo} is private, renamed or gone`,
+      );
+    }
+    for (const node of connection.nodes ?? []) {
+      const number = toCount(node?.number);
+      if (number > 0) numbers.push(number);
+    }
+    const { hasNextPage, endCursor } = connection.pageInfo;
+    if (!hasNextPage || !endCursor) return { repo, numbers };
+    if (page === CENSUS_MAX_PAGES - 1) return null;
+    after = endCursor;
+  }
+  return null;
+}
+
+/** Which projects have moved since `floor`, and whether the answer is complete. */
+export interface Moved {
+  /** Project path to the newest instant the probe saw in it. */
+  latest: Record<string, string>;
+  /**
+   * False when the probe could not see everything — past the search cap — so the
+   * caller must assume every project may have moved rather than trusting a
+   * prefix.
+   */
+  complete: boolean;
+}
+
+/**
+ * Asks, in one request for the whole fleet, which projects have anything newer
+ * than `floor`.
+ *
+ * This is the cheapest question in the tool: **cost 1 and 1.97s across 32
+ * repositories**, measured, and against a two-hour floor it named four of them.
+ * The other twenty-eight are twenty-eight requests that do not happen — which is
+ * the entire point, because a project whose pull requests have all been merged
+ * and untouched for months has nothing to say and should not be asked.
+ *
+ * It answers with the newest instant seen per project rather than a bare set, so
+ * the caller can compare against **each project's own** watermark instead of the
+ * shared floor the probe had to use.
+ */
+export async function probeMoved(
+  repos: string[],
+  token: string,
+  floor: string,
+  signal?: AbortSignal,
+): Promise<Moved> {
+  const latest: Record<string, string> = {};
+  if (repos.length === 0) return { latest, complete: true };
+  const q = buildCensusProbe(repos, canonicalTime(floor));
+  let after: string | null = null;
+
+  for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
+    signal?.throwIfAborted();
+    const data: CensusProbeResponse = await post<CensusProbeResponse>(
+      token,
+      CENSUS_PROBE_QUERY,
+      { q, first: CENSUS_PAGE_SIZE, after },
+      { name: "census-probe", cost: thinCost() },
+      signal,
+    );
+    // Past the cap the probe cannot rule anything out, and a probe that rules
+    // out a project wrongly skips it for ever. Say so instead.
+    if (page === 0 && data.search.issueCount > SEARCH_CAP) return { latest, complete: false };
+
+    for (const node of data.search.nodes ?? []) {
+      const repo = node?.repository?.nameWithOwner;
+      const at = toTime(node?.updatedAt);
+      if (typeof repo !== "string" || repo === "" || at === null) continue;
+      const seen = latest[repo];
+      if (seen === undefined || at > seen) latest[repo] = at;
+    }
+
+    const { hasNextPage, endCursor } = data.search.pageInfo;
+    if (!hasNextPage || !endCursor) return { latest, complete: true };
+    after = endCursor;
+  }
+  return { latest, complete: false };
 }
 
 /** The GitHub half of the census seam. */
