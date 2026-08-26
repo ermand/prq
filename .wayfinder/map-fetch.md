@@ -1,0 +1,228 @@
+---
+label: wayfinder:map
+title: A fetch layer that cannot bombard a forge
+---
+
+# A fetch layer that cannot bombard a forge
+
+## Destination
+
+One durable, background-drained queue owning **every** request prq makes to
+GitHub and GitLab, with an **incremental census** on top of it — built in place
+and verified against the live forges. Reaching the end means: a census
+re-fetches only what moved; a throttle is classified rather than collapsed into
+`GitHub returned 403`; the walk backs off and later resumes from a checkpoint
+instead of discarding rows; and no future feature can bombard a forge without
+going through the queue. It ends on a measured before/after — requests, points
+and wall time for a full and an incremental census, and a throttle **survived**
+rather than reported.
+
+This is a second map beside
+[Build-ready spec for a read-only PR review TUI](./map.md), not a widening of
+it. That map's destination is the board and its spec; this one's is the traffic
+underneath. Its still-open frontier is unrelated, with one exception recorded in
+Notes.
+
+## Notes
+
+- **Domain**: rate-limit engineering against two forge APIs; durable work
+  queues; SQLite concurrency. The tool already exists — this is a change in
+  place, not a greenfield design.
+- **Execution is carried into this map.** Each ticket resolves a decision *and*
+  moves the code, verified against live GitHub and GitLab. Settled while
+  charting on 2026-08-26, matching the 2026-08-04 override on the other map.
+- **Skills every session should consult**: `/grilling` and `/domain-modeling` by
+  default; `/research` for the research tickets; `/prototype` for the prototype
+  ticket.
+- **Settled while charting (2026-08-26)**:
+  - **The census is the load; the sync is not.** Both facts are measured below.
+  - **A background worker draining a durable, SQLite-backed queue.** This
+    **reverses** the other map's out-of-scope line *"Background daemon and
+    desktop notifications — v1 is a TUI you open"*. The reversal is narrow and
+    it is safe: that rule protects the board's *"since I last looked"* baseline,
+    and the census has its own tables, its own command and no diff — `domain.ts`
+    never learned about it. Scheduling the census costs nothing the other map
+    ruled on. **Notifications are not part of the reversal** and stay out of
+    scope.
+  - **Both providers, one queue.** The `ProviderClient` / `CensusClient` seam
+    already exists, and GitLab has measured walls of its own: a 250-complexity
+    ceiling, a server-side timeout on `gitlab-org/gitlab` returned as HTTP 200
+    with 51 `errors[]` entries, and a token that has expired mid-operation. A
+    GitHub-only queue would grow a parallel mechanism for the second provider.
+- **Measured while charting — do not re-litigate**:
+  - **One HTTP path, no retry, no backoff, no `Retry-After`.** `post()` in
+    `src/github.ts:95-140` handles 502/504, non-JSON bodies and `errors[]`.
+    A 403 or 429 falls straight through to `GitHub returned 403`.
+  - **Rate-limit telemetry is already collected and thrown away.**
+    `rateLimit { cost, remaining }` is accumulated at `src/github.ts:180-181`
+    and returned in `FilterResult`; it gates nothing.
+  - **The primary budget is not the wall.** Live at charting time: GraphQL
+    `5000/5000`, core `4999/5000`. A whole census measured ~55 points, so
+    exhausting 5000 would take ~90 censuses in one hour. **Named on 2026-08-26:
+    the wall is the secondary CPU-time rule, and it cannot be observed** — see
+    the first decision below.
+  - **No throttle has ever been recorded.** `census_run.failed` is NULL for all
+    20 projects; zero truncations; the last census ran `2026-08-20T13:15Z`.
+    Whatever fired was never persisted, which is itself a finding.
+  - **The census re-walks everything, every run.** 2181 pull requests and 3565
+    review acts, ~55 pages, ~2m21s. `since` is deliberately unplumbed because
+    `writeCensus` (`src/store.ts:899-925`) is a **full replace** scoped to
+    `(provider, repo)`: a bounded walk would delete the history and write back
+    only the recent slice. The load is structural.
+  - **A failed census keeps its rows but loses its age.** `writeCensus` returns
+    early on `failed !== null` (`src/store.ts:918`) *after* having already
+    replaced the `census_run` row — so a throttle overwrites `at`.
+  - **The sync is 2 GraphQL requests per provider at cost 1 each**, run 29 times
+    in 7 days. It cannot be the throttle source unless something re-fires it.
+  - **HTTP caching is not available on the current transport, and now for a
+    measured reason.** GitHub's `POST /graphql` emits no `etag`,
+    `last-modified` or `cache-control`, and ignores `If-None-Match` *while
+    charging for the request*. GitLab's GraphQL POST does emit an ETag and then
+    ignores `If-None-Match`. Settled by
+    [Whether a request can be free](./tickets/0024-conditional-requests.md),
+    which also refused the REST alternative and handed over the mechanism that
+    replaced it.
+- **One ticket on the other map is now downstream of this one.**
+  [Failure handling and retry on a sync](./tickets/0009-refresh-and-caching.md)
+  asks whether a 502 is retried, with what backoff, and whether failures are
+  recorded. Retry policy for *all* traffic is settled here, by
+  [How a throttle is classified](./tickets/0030-throttle-classes.md). Whoever
+  picks up 0009 should read that first and answer only the sync-facing UX half.
+
+## Decisions so far
+
+<!-- one line per closed ticket: enough to judge relevance, then open the link -->
+
+- [What GitHub's rate limits are, and which signal names them](./tickets/0023-github-limits-and-signals.md)
+  — **the wall is the secondary CPU-time rule and it is invisible**: 90s of CPU
+  per 60s real time, of which 60s may be GraphQL, and GitHub states there is no
+  way to check it. `performCensus` runs ~140s of response time over 141s real,
+  ~99% of the allowance continuously — which is why the primary budget read
+  `5000/5000` while the driver was throttled. So pacing must be **conservative
+  by construction**, not reactive on `x-ratelimit-remaining`. A GraphQL timeout
+  is billed at **declared cost + 10** (105→115 twice, 2→12) with zero bytes
+  returned, so halving a page cuts the next failure's cost linearly to a floor
+  of 11; prq's real census page is cost 1, so a page timeout costs 11. The ~10s
+  502 is **not** a rate limit and not a clock — an identical query failed
+  identically after 60s, four times, while a cost-3 query returned 200 at
+  14.11s — so it belongs in the query-shape path, never the backoff path.
+  **Status alone cannot classify**: `retry-after` appeared on none of seven live
+  shapes, a 403 rate limit carries a *degenerate* header set
+  (`limit 0, used 0, remaining 0`) and a JSON body rather than the HTML
+  `post()` assumes, and `x-github-request-id` is the only signal present on all
+  seven. Corrects research note 0001b's mechanism for the 502.
+- [Whether a request can be free](./tickets/0024-conditional-requests.md)
+  — **both halves refused, and the refusal produced the incremental
+  mechanism.** A GitHub 304 *is* free (8 conditional GETs held `used` at 76),
+  but a REST census is 2215 requests against 34 GraphQL pages, 65:1 and ~27
+  minutes; and the ETag probe would buy **zero** points once the mechanism below
+  exists. GraphQL has no conditional request, proven by exhaustion. What it has
+  instead: **one `search(type: ISSUE, "… is:pr updated:>=<date>")` returned all
+  81 pull requests that moved in 6 days with all 152 review acts at cost 1**,
+  against 27 for the full walk — the same transport the scan already uses.
+  **Reviews do bump `updated_at`** (1238 of 1241 measured), but bursts of
+  `COMMENTED` reviews coalesce into one bump, so a watermark at exactly
+  `max(updated_at)` would permanently skip trailing members: 6s is the measured
+  floor, 5 minutes the recommended margin. Search paging caps at 1000 results.
+  **"Cache" therefore collapses into "the store already is the cache."**
+- [What GitLab's limits are, and how a throttle differs from a timeout](./tickets/0025-gitlab-limits-and-signals.md)
+  — **no points budget at all**: requests per minute in one bucket shared by
+  REST and GraphQL, 2000/min authenticated, plus a second 2000/min ceiling per
+  IP shared with `gh` and any agent on the machine. The complexity ceiling is
+  **per request and static** — two score-181 queries in one window both passed,
+  362 against a limit of 250. **0019 was wrong that GitLab has no cost signal**:
+  `queryComplexity { limit score }` is returned pre-execution on every
+  non-rejected response, so adaptive page sizing is possible and the hard-coded
+  `first:50` can go. **Status is decisive and the modes do not overlap**: 429
+  throttle; 200 + `errors[]` + *no* `data` key + 34ms = complexity rejection;
+  200 + `errors[]` + *partial* data + ~30s = timeout; 401 and 403 terminal;
+  **503 Gitaly exhaustion is the only retryable class** (clean 200 eight seconds
+  later). A 304 is **not** free here — `ratelimit-observed` increments and
+  `x-runtime` is unchanged — the opposite of GitHub. The 429 body is
+  `text/plain`, never JSON. And a dead token's 401 is metered against the
+  **500/min unauthenticated per-IP** bucket, so retrying one burns budget shared
+  with every other tool. Measured unauthenticated: the driver's `glab`
+  credential expired `2026-08-21T14:51:14+02:00` and is dead now.
+- [Whether two processes can write this store safely](./tickets/0026-two-writers-one-store.md)
+  — **yes, and the danger is elsewhere.** WAL is set in code
+  (`src/store.ts:602`), but `busy_timeout` is **per-connection** and
+  `bun:sqlite` defaults it to 0, so a drainer not opened through `Store.open`
+  inherits no retry — and because `bun:sqlite` is synchronous, a 5s
+  `busy_timeout` is a 5s **freeze of the JS thread**, not a background wait.
+  `db.transaction()` emits DEFERRED `BEGIN`, and a read-then-write transaction
+  fails with **`SQLITE_BUSY_SNAPSHOT` (errno 517), which no `busy_timeout` ever
+  retries** — only `BEGIN IMMEDIATE` fixes it, and both errnos carry the
+  identical message. **No torn reads**: 2700 reads across a deliberately stalled
+  1231ms replace saw only the before and after states, never zero. **The lock is
+  held for tens of milliseconds** — 92.2ms total for a whole 20-project census,
+  worst single 9.53ms — so `writeCensus` must *not* be split for concurrency.
+  The real cost is a **global recompute**: a 1-PR project cost 9.53ms, more than
+  the largest, because `writeCensus` ends with `DELETE FROM contributor` plus a
+  full-corpus rescan, ~60ms of the 92ms, paid 20 times per run. An incremental
+  census writing a five-row delta still pays it unless it is hoisted or made
+  incremental.
+
+## Not yet specified
+
+- ~~**Raising the ceiling instead of respecting it.**~~ **Ruled out
+  2026-08-26** — moved to Out of scope. The premise was that more budget helps;
+  0023 measured that the binding limit is the invisible CPU-time rule, so a
+  second token or a GitHub App buys points, and points were never the
+  constraint.
+- **Whether the census command survives the drainer.** If the queue keeps
+  history continuously fresh, `prq census` becomes a way to enqueue rather than a
+  way to walk, and the ~2m21s foreground run may have no reason to exist. Hangs
+  on the drainer existing.
+- **Whether the board sync joins the drainer.** Automatic syncing would move the
+  diff baseline without the driver asking, which is exactly what the other map's
+  *"sync is an explicit act"* rule forbids. The queue makes it *possible*, which
+  is not an argument that it should happen. Hangs on the drainer's shape.
+- **Cursor paging past a wall too big to walk.** Inherited from the other map's
+  fog: GitLab's complexity ceiling caps one page, and `gitlab-org/gitlab` (3068
+  open MRs) times out server-side on the rich selection regardless of page size.
+  Sharper after 0025: the ceiling is **per request and static**, and
+  `queryComplexity { limit score }` reports the score pre-execution, so page
+  size can be *computed* rather than guessed and the hard-coded `first:50` has no
+  reason to survive. Durable checkpoints are the other missing half. Still not
+  ticketed because a thinner field set for huge projects is a separate call.
+- **What `census_run.at` means once a census is incremental.** Today it is "when
+  we last walked", and a failure overwrites it. With a watermark it has to mean
+  "how far forward the history is trusted", which is a different value and may
+  need a second column.
+- **Whether the queue should defend against traffic prq does not own.** Sharper
+  after 0023 and 0025, and worse than charting assumed: GitLab enforces a second
+  2000/min ceiling **per IP**, shared with `gh` and with any coding agent on this
+  machine, and GitHub's binding CPU-time rule is per user across every tool
+  holding that token. So prq can be a perfect citizen and still be throttled by
+  its neighbour, and it cannot see the neighbour's traffic. Too coarse to ticket
+  until somebody decides whether prq should degrade politely or simply report it.
+- **Closing the GitLab measurements taken unauthenticated.** 0025 was measured
+  with a dead credential, so the authenticated 2000/min bucket, the 250-rather-
+  than-200 complexity limit and the Free-tier specifics are cited from 0019 or
+  from source rather than observed. Each gap in that file names the command that
+  closes it. Needs `glab auth login`, which is interactive and the driver's to
+  run.
+
+## Out of scope
+
+<!-- ruled beyond the destination; closed, never graduates -->
+
+- **Desktop notifications.** The daemon reversal is about draining a queue and
+  nothing else. A background process that also *tells you things* is a different
+  feature and the other map's ruling stands.
+- **Any write to a forge.** Inherited and unchanged: prq reads.
+- **Hosting prq, or storing tokens anywhere.** Credentials come from spawning
+  `gh` and `glab`; the store is local `bun:sqlite`. A queue does not change that.
+- **GitHub Enterprise Server hosts and multiple accounts.** One authenticated
+  account per provider. Note this is distinct from the *multi-token* idea in the
+  fog above, which is about budget rather than about identity.
+- **A general-purpose job framework.** The queue exists to pace forge requests.
+  Retries of arbitrary work, cron expressions, and a plugin surface are not in
+  its job description.
+- **Raising the ceiling instead of respecting it** — a GitHub App installation
+  token, or several tokens, to get more budget. **Ruled out on evidence
+  2026-08-26**, having been charted as fog the same day:
+  [0023](./tickets/0023-github-limits-and-signals.md) measured that the binding
+  limit is the invisible secondary CPU-time rule, not the 5000-point primary
+  budget. More tokens buy points, and points were never the constraint. This
+  returns only if the destination is redrawn.

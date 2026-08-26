@@ -5,10 +5,15 @@ with YAML frontmatter.
 
 ```
 .wayfinder/
-  map.md              # the map — label: wayfinder:map
-  tickets/NNNN-slug.md  # child issues of the map
-  wf.mjs              # frontier query
+  map.md                # a map — label: wayfinder:map
+  map-<slug>.md         # a second map, for a separate destination
+  tickets/NNNN-slug.md  # child issues, of whichever map their `parent` names
+  wf.mjs                # frontier query
 ```
+
+**Several maps share one `tickets/` directory.** Ids are unique across all of
+them, so a blocking edge may cross a map boundary. `parent` is what assigns a
+ticket to a map: `map` for `map.md`, `map-fetch` for `map-fetch.md`.
 
 ## Frontmatter
 
@@ -33,7 +38,8 @@ existing id plus one. Body is `## Question` only.
 
 **Claim a ticket** — set `assignee` to the dev driving the map *before any work*.
 
-**Query the frontier** — `node .wayfinder/wf.mjs`. Frontier = `status: open`,
+**Query the frontier** — `node .wayfinder/wf.mjs` reports every map, grouped;
+`node .wayfinder/wf.mjs map-fetch` reports one. Frontier = `status: open`,
 `assignee: ~`, and every id in `blocked_by` closed.
 
 **Resolve a ticket** — append a `## Resolution` section to the ticket body, set
