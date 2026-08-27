@@ -18,6 +18,7 @@ import {
   narrowToMoved,
   oldestSync,
   performSync,
+  PROVIDER_ORDER,
   readAll,
   reconcileAll,
   viewersOf,
@@ -25,6 +26,7 @@ import {
 import { DUTY_BUDGET_MS, WINDOW_MS } from "./pace";
 import { drain, enqueueCensus } from "./queue";
 import { resolveStorePath, Store, storePath } from "./store";
+import { relativeAge } from "./render";
 import { observeTraffic, type TrafficSink } from "./traffic";
 import { openTracking } from "./tracking";
 import { runApp } from "./tui";
@@ -457,6 +459,26 @@ async function main(): Promise<void> {
         `\n${read} pull request(s) read across ${outcome.done.length - failed.length} project(s)` +
           `${outcome.remaining === 0 ? "" : `, ${outcome.remaining} still queued`}\n`,
       );
+
+      // The census and the board are different reads of different data, and the
+      // difference is invisible from here: somebody who has just watched prq
+      // fetch pull requests reasonably expects the board to move, and it cannot.
+      // A census is repo-wide and all-states; it never asks `involves:@me`, so it
+      // never learns whether a review is requested of *you* — the board's rows
+      // are not derivable from what it stored. Said once, only when a read
+      // actually landed and the board is the staler of the two.
+      if (read > 0) {
+        const board = PROVIDER_ORDER.map((p) => store.lastSync(p)?.at ?? null).filter(
+          (at): at is string => at !== null,
+        );
+        const stalest = board.length === 0 ? null : board.sort()[0]!;
+        process.stdout.write(
+          stalest === null
+            ? "the board is a separate read and has never been synced — `prq sync` fills it\n"
+            : `the board is a separate read, still ${relativeAge(stalest)} old — ` +
+              "`prq sync` refreshes it\n",
+        );
+      }
       if (failed.length > 0 || outcome.deferred.length > 0) throw new SilentFailure();
       return;
     }

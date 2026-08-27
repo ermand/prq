@@ -274,6 +274,18 @@ It writes its own tables. A census never touches the board's rows, and a sync
 never touches the census — one is fast, ego-scoped and destructive, the other is
 slow, repo-wide and accumulative.
 
+**So a census does not refresh the board, and could not.** It is repo-wide and
+all-states; it never asks `involves:@me`, so it never learns whether a review is
+requested of *you*, whether your block is stale, or where a pull request sits in
+your buckets. None of the board's rows are derivable from what a census stored —
+`prq sync` is a different question to the forge, not a cached version of the same
+one. The census says so on the way out when a read actually landed:
+
+```
+2 pull request(s) read across 2 project(s)
+the board is a separate read, still 14h old — `prq sync` refreshes it
+```
+
 **The sync needs none of this, and cannot use it.** Its scan is `is:pr is:open`,
 so it has never fetched a merged pull request in the first place — a merged one
 leaves the set, which is precisely how `left` is detected. It cannot be narrowed
