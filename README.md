@@ -1,3 +1,5 @@
+<img src="web/public/favicon.svg" alt="" width="56" height="56">
+
 # prq
 
 A terminal dashboard for the pull and merge requests that concern you, across a
@@ -573,6 +575,8 @@ OpenTUI's native core, not the application.
 | `src/tui.ts` | the OpenTUI dashboard |
 | `src/cli.ts` | entry point, argument parsing, `prq web`, `census`, `drain`, `queue` |
 | `web/` | the React dashboard: board, projects, people — `components/change.tsx` owns the words a change is said in |
+| `web/src/components/mark.tsx` | the mark, and the numbers `web/public/favicon.svg` is held to |
+| `web/public/` | favicon, app icons, manifest — served at the site root |
 | `CONTEXT.md` | domain glossary — read this before changing the model |
 | `.wayfinder/` | the design map: decisions made, and what is still open |
 

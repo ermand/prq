@@ -14,8 +14,23 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "prq" },
+      // The board is dark and full-bleed; without this the mobile browser draws
+      // its chrome in white directly above the canvas.
+      { name: "theme-color", content: "#0d1117" },
     ],
-    links: [{ rel: "stylesheet", href: appCss }],
+    links: [
+      { rel: "stylesheet", href: appCss },
+      // The SVG is the real icon and the only one that scales. The `.ico` is the
+      // fallback for browsers that will not take an SVG, and it is also what
+      // gets requested at `/favicon.ico` whether or not it is declared, so it is
+      // declared: an undeclared miss is a 404 on every page load.
+      { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
+      { rel: "icon", type: "image/x-icon", sizes: "16x16 32x32 48x48", href: "/favicon.ico" },
+      // Squared off on purpose — iOS applies its own corner mask, and a tile
+      // that arrives pre-rounded gets rounded twice.
+      { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png" },
+      { rel: "manifest", href: "/manifest.webmanifest" },
+    ],
   }),
   component: () => (
     <Shell>

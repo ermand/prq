@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="prq">
+  <title>prq</title>
+  <rect width="32" height="32" rx="7" fill="#0d1117"/>
+  <circle cx="16.75" cy="13.5" r="5.5" fill="none" stroke="#4493f8" stroke-width="4.75"/>
+  <rect x="7" y="5.5" width="4.75" height="21" rx="2.375" fill="#f0f6fc"/>
+</svg>
