@@ -12,7 +12,7 @@ import { PAGE_FRAME, PAGE_TOOLBAR, TABLE_HEADER, TABLE_ROW, TOOLBAR_CONTENT } fr
 const ROWS = Array.from({ length: 12 }, (_, i) => i);
 
 function Bar({ className }: { className: string }) {
-  return <span className={`block h-3 animate-pulse rounded bg-surface-raised ${className}`} />;
+  return <span className={`block h-3 rounded bg-surface-raised motion-safe:animate-pulse ${className}`} />;
 }
 
 export function TableSkeleton() {
@@ -23,6 +23,11 @@ export function TableSkeleton() {
       aria-label="Loading table"
       className="flex min-h-0 flex-1 flex-col"
     >
+      <div className="shrink-0 bg-surface">
+        <div className={`${PAGE_FRAME} pt-4 pb-1`}>
+          <Bar className="h-5 w-24" />
+        </div>
+      </div>
       <div className={PAGE_TOOLBAR}>
         <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT}`}>
           <Bar className="w-64" />

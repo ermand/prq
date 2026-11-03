@@ -175,10 +175,9 @@ middle-click and cmd-click open a background tab and "copy link address" works.
 A PR whose API link failed validation shows `✕` instead, rather than a control
 that does nothing.
 
-**Sync is still explicit.** A page load calls a read-only server function; it
-never touches the network. The sync button is the only thing that does, and it is
-the only write path in the app — every other outbound action is an anchor to the
-forge, so read-only is structural rather than a matter of discipline.
+**Sync is still explicit.** Page loads read local data without contacting a forge.
+The Sync button fetches updates. Settings and profile controls write local tracking
+and identity records; outbound links open GitHub or GitLab without changing a PR.
 
 Reloading is safe, and slightly better than the TUI: changes are persisted, so a
 refresh re-reads the diff instead of losing it.
@@ -189,16 +188,35 @@ by a reload. The CLI behaves the same way, having printed them once.
 
 ### Filters
 
-The text box matches title, repo, author and number, so the pills next to it are
-the three things it cannot express:
+The text box matches title, repo, author and number. Additional controls filter by:
 
-- **`changed`** — only rows that moved since the last sync. This is the TUI's
-  `c`, and it was the one feature the board did not have.
-- **`forge`** — taps through `gh`, then `gl`, then off.
-- **`no drafts`**
+- **Changed**: only pull requests that changed since the last sync.
+- **All forges / GitHub / GitLab**: choose a provider.
+- **Hide drafts**: exclude draft pull requests.
 
-All of them live in the URL alongside the grouping and the selection, so a
-filtered board is a link you can send.
+**Grouped** and **List** switch the layout. **Reset filters** clears the text and
+structural filters without changing the layout or selection. The count shows how
+many open pull requests match, and all filters remain in the URL.
+
+On narrow screens, board titles wrap. Project and people tables scroll horizontally
+instead of squeezing names out of view.
+
+### Browser keyboard controls
+
+| Key | Does |
+| --- | --- |
+| `/` | Focus the board filter when no detail is open |
+| `j` / `k` | Open the next or previous pull request |
+| `o` | Open the selected pull request on its forge |
+| `Escape` | Close the detail and return focus to its row |
+| `Tab` / `Shift+Tab` | Move through controls, staying inside an open detail |
+
+The first Tab stop skips navigation. Slow page loads show a skeleton that respects
+reduced motion, and failed page loads offer **Try again**.
+
+Project and person details load only their detail payload. Census dashboards filter
+retained untracked history in SQLite before loading rows into memory. Inactive
+projects remain tracked and their history still counts.
 
 ## The census
 

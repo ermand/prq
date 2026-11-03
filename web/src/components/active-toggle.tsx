@@ -52,10 +52,13 @@ export function ActiveToggle({
         type="button"
         onClick={toggle}
         disabled={busy}
+        aria-label={`${what}: ${active ? "active" : "inactive"}`}
+        aria-pressed={active}
+        aria-busy={busy}
         title={
           active
             ? `${what} is active. Marking it inactive ${inactiveHint}`
-            : `${what} is inactive — ${inactiveHint.replace(/^stops/, "not")}. Click to resume.`
+            : `${what} is inactive. Activate to resume. Stored history is unchanged.`
         }
         /*
          * The two states are deliberately unequal in weight. Rendered as a
@@ -78,7 +81,7 @@ export function ActiveToggle({
       >
         {busy ? "…" : active ? "active" : "inactive"}
       </button>
-      {error !== null && <span className="font-mono text-meta text-danger">{error}</span>}
+      {error !== null && <span role="alert" className="font-mono text-meta text-danger">{error}</span>}
     </span>
   );
 }

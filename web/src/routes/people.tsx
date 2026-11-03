@@ -43,18 +43,20 @@ export const Route = createFileRoute("/people")({
     variant: search.variant === "B" || search.variant === "C" ? search.variant : undefined,
   }),
   loaderDeps: ({ search }) => ({ id: search.id }),
-  loader: async ({ deps }) => ({
-    people: await getPeople(),
-    profile: deps.id === undefined ? null : await getPerson({ data: deps.id }),
-  }),
+  loader: async ({ deps }) =>
+    deps.id === undefined
+      ? { people: await getPeople(), profile: null }
+      : { people: null, profile: await getPerson({ data: deps.id }) },
   component: People,
 });
 
 function People() {
   const { people, profile } = Route.useLoaderData();
-  const { id, q, bots, inactive } = Route.useSearch();
+  const { q, bots, inactive } = Route.useSearch();
 
-  if (people.empty) {
+  if (profile !== null) return <PersonProfile profile={profile} />;
+
+  if (people === null || people.empty) {
     return (
       <EmptyCentered title="People">
         No census yet. Run <code className="text-fg">prq census</code> first —
@@ -62,10 +64,6 @@ function People() {
         sees pull requests that involve you.
       </EmptyCentered>
     );
-  }
-
-  if (id !== undefined && profile !== null) {
-    return <PersonProfile profile={profile} />;
   }
 
   return (

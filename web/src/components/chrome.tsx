@@ -15,25 +15,17 @@ import {
   TOOLBAR_CONTROL,
 } from "./system";
 
-export function PageShell({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <h1 className="sr-only">{title}</h1>
-      {children}
-    </div>
-  );
+export function PageShell({ children }: { children: ReactNode }) {
+  return <div className="flex min-h-0 flex-1 flex-col">{children}</div>;
 }
 
-export function PageToolbar({ children }: { children: ReactNode }) {
+export function PageToolbar({ title, children }: { title?: string; children: ReactNode }) {
   return (
     <header className={PAGE_TOOLBAR}>
-      <div className={`${PAGE_FRAME} ${TOOLBAR_CONTENT}`}>{children}</div>
+      <div className={PAGE_FRAME}>
+        {title && <h1 className="pt-4 text-title text-fg">{title}</h1>}
+        <div className={TOOLBAR_CONTENT}>{children}</div>
+      </div>
     </header>
   );
 }
@@ -60,15 +52,30 @@ export function FilterSearch({
   id?: string;
 }) {
   return (
-    <input
-      id={id}
-      type="search"
-      value={value}
-      placeholder={placeholder}
-      aria-label={label}
-      onChange={(e) => onChange(e.target.value)}
-      className={`${TOOLBAR_CONTROL} w-full min-w-40 sm:w-48`}
-    />
+    <div className="relative w-full min-w-0 sm:w-56">
+      <svg
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-fg-muted"
+      >
+        <circle cx="7" cy="7" r="4.5" />
+        <path d="m10.5 10.5 3 3" />
+      </svg>
+      <input
+        id={id}
+        type="search"
+        value={value}
+        placeholder={placeholder}
+        aria-label={label}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={(e) => onChange(e.target.value)}
+        className={`${TOOLBAR_CONTROL} w-full min-w-0 pl-9`}
+      />
+    </div>
   );
 }
 

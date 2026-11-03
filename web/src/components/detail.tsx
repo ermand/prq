@@ -41,45 +41,43 @@ export function Detail({
         {/* The panel is the safe place to reach the dashboards. The row itself
             already carries two targets that must not overlap — select, and leave
             for the forge — and a third inside it would be a nested anchor. */}
-        <div className="flex items-center gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2 font-mono text-meta text-fg-muted">
-            <span>{providerLabel(pr.provider)}</span>
+        <div className="flex items-start gap-2">
+          <div className="flex min-w-0 flex-1 items-baseline gap-2 font-mono text-meta text-fg-muted">
+            <span className="shrink-0">{providerLabel(pr.provider)}</span>
             <Link
               to="/repos"
               search={{ r: `${pr.provider}:${pr.repo}` }}
               title="This project's history"
-              className="truncate hover:text-accent hover:underline"
+              className="min-w-0 [overflow-wrap:anywhere] hover:text-accent hover:underline"
             >
               {pr.repo}
             </Link>
-            <span className="text-fg-muted">#{pr.number}</span>
+            <span className="shrink-0 text-fg-muted">#{pr.number}</span>
           </div>
           {onClose !== undefined && (
-            <Button variant="ghost" size="row" id="board-detail-close" onClick={onClose} aria-label="Close detail">
-              close
+            <Button variant="ghost" size="row" className="shrink-0" id="board-detail-close" onClick={onClose} aria-label="Close detail">
+              Close
             </Button>
           )}
         </div>
 
-        {pr.url === null ? (
-          // `safeUrl` rejected whatever the API returned. Saying so is better
-          // than rendering a dead control.
-          <p className="mt-2 text-title leading-snug text-fg">
-            {pr.title}
-            <span className="mt-1 block text-body font-normal text-danger">
-              no usable link — the API returned an address that was not https
-            </span>
+        <h2 className="mt-2 text-title leading-snug text-fg [overflow-wrap:anywhere]">
+          {pr.url === null ? pr.title : (
+            <a
+              href={pr.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="hover:text-accent hover:underline"
+            >
+              {pr.title}
+              <span aria-hidden="true" className="ml-1.5 text-fg-muted">↗</span>
+            </a>
+          )}
+        </h2>
+        {pr.url === null && (
+          <p className="mt-1 text-body text-danger">
+            No usable link. The API returned an address that was not HTTPS.
           </p>
-        ) : (
-          <a
-            href={pr.url}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="mt-2 block text-title leading-snug text-fg hover:text-accent hover:underline"
-          >
-            {pr.title}
-            <span className="ml-1.5 text-fg-muted">↗</span>
-          </a>
         )}
 
         <div className="mt-3 flex flex-wrap gap-1.5">
@@ -88,7 +86,7 @@ export function Detail({
         </div>
       </div>
 
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 border-b border-border-muted p-4">
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 border-b border-border-muted p-4">
         <Field name="author">
           {pr.author === "" ? (
             <span className="text-fg-subtle">unknown</span>
@@ -152,7 +150,7 @@ export function Detail({
                   {stack.position}/{stack.size}
                   {stack.precision === "approximate" && "~"}
                 </Badge>
-                <span className="truncate font-mono text-meta text-fg-muted">
+                <span className="min-w-0 font-mono text-meta text-fg-muted [overflow-wrap:anywhere]">
                   {stack.id}
                 </span>
               </li>
@@ -193,7 +191,7 @@ function Field({ name, children }: { name: string; children: React.ReactNode }) 
   return (
     <>
       <dt className="text-label text-fg-muted">{name}</dt>
-      <dd className="truncate text-body text-fg">{children}</dd>
+      <dd className="min-w-0 text-body text-fg [overflow-wrap:anywhere]">{children}</dd>
     </>
   );
 }

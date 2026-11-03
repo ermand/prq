@@ -13,7 +13,8 @@ export const Route = createRootRoute({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "prq" },
+      { title: "prq · Your review queue" },
+      { name: "description", content: "Your GitHub and GitLab review queue, with local project history and contribution profiles." },
       // The board is dark and full-bleed; without this the mobile browser draws
       // its chrome in white directly above the canvas.
       { name: "theme-color", content: "#0d1117" },
@@ -34,9 +35,12 @@ export const Route = createRootRoute({
   }),
   component: () => (
     <Shell>
-      <div className="flex h-screen flex-col">
+      <div className="flex h-dvh flex-col overflow-hidden">
+        <a href="#page-content" className="skip-link">Skip to content</a>
         <Nav />
-        <Outlet />
+        <div id="page-content" tabIndex={-1} className="flex min-h-0 flex-1 flex-col">
+          <Outlet />
+        </div>
       </div>
     </Shell>
   ),

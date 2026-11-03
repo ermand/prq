@@ -1,11 +1,4 @@
-/**
- * The one navigation bar.
- *
- * Deliberately thin, and deliberately not merged into each page's own header.
- * Merging would mean every page injecting controls into a shared bar through
- * context or a portal, which costs more than the ~30px it saves — and vertical
- * space on this board is real, so the strip carries links and nothing else.
- */
+/** Primary navigation stays fully visible at the narrowest supported width. */
 
 import { Link } from "@tanstack/react-router";
 import { Mark } from "./mark";
@@ -21,19 +14,12 @@ const TABS = [
 export function Nav() {
   return (
     <nav className={APP_NAV} aria-label="Primary">
-      <div className={`${PAGE_FRAME} flex h-full items-center gap-4 overflow-x-auto`}>
-        {/* One name, said once: the glyph is `aria-hidden`, the word is the
-            accessible text. `gap-2` rather than the strip's `gap-4`, so the two
-            read as one lockup instead of as two items in the list of links.
-
-            The glyph waits for `sm`. This strip already scrolls at 320px, and
-            21px of mark bought nothing there while pushing `Settings` further
-            out of reach — measured, the nav's overflow went 34px -> 56px. */}
-        <span className="flex shrink-0 items-center gap-2">
-          <Mark className="hidden sm:block" />
-          <span className="font-mono text-title text-fg">prq</span>
-        </span>
-        <ul className="flex h-full items-center gap-1">
+      <div className={`${PAGE_FRAME} flex h-full items-center gap-2 sm:gap-6`}>
+        <Link to="/" aria-label="prq home" className="flex shrink-0 items-center gap-2 rounded-md">
+          <Mark />
+          <span className="hidden font-mono text-title tracking-tight text-fg sm:inline">prq</span>
+        </Link>
+        <ul className="flex h-full min-w-0 items-center gap-0.5 sm:gap-1">
           {TABS.map((tab) => (
             <li key={tab.to}>
               <Link
@@ -44,11 +30,11 @@ export function Nav() {
                 activeOptions={{ exact: tab.to === "/" }}
                 activeProps={{
                   className:
-                    "inline-flex h-8 items-center rounded-md bg-surface-raised px-3 text-chip text-fg",
+                    "inline-flex h-8 items-center rounded-md bg-surface-raised px-2 text-chip text-fg sm:px-3",
                 }}
                 inactiveProps={{
                   className:
-                    "inline-flex h-8 items-center rounded-md px-3 text-chip text-fg-muted hover:bg-surface hover:text-fg",
+                    "inline-flex h-8 items-center rounded-md px-2 text-chip text-fg-muted transition-colors hover:bg-surface hover:text-fg sm:px-3",
                 }}
               >
                 {tab.label}
@@ -56,6 +42,9 @@ export function Nav() {
             </li>
           ))}
         </ul>
+        <span className="ml-auto hidden text-meta text-fg-muted md:inline">
+          Local workspace
+        </span>
       </div>
     </nav>
   );

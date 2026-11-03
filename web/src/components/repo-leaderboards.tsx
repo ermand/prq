@@ -112,9 +112,9 @@ export function Authors({ authors, max }: { authors: AuthorStat[]; max: number }
         <span role="columnheader">merged and closed</span>
         <span role="columnheader">lines added and removed</span>
       </div>
-      <ul role="presentation" className={LIST}>
+      <div role="rowgroup" className={LIST}>
         {authors.slice(0, max).map((author, i) => (
-          <li
+          <div
             role="row"
             aria-rowindex={i + 2}
             key={identityKey(author.provider, author.username)}
@@ -144,9 +144,9 @@ export function Authors({ authors, max }: { authors: AuthorStat[]; max: number }
               <span className="text-success">+{lines(author.additions)}</span>{" "}
               <span className="text-danger">−{lines(author.deletions)}</span>
             </span>
-          </li>
+          </div>
         ))}
-      </ul>
+      </div>
     </div>
   );
 }
@@ -170,9 +170,9 @@ export function Reviewers({ reviewers, max }: { reviewers: ReviewerStat[]; max: 
         <span role="columnheader">review acts</span>
         <span role="columnheader">approved, changes requested, commented</span>
       </div>
-      <ul role="presentation" className={LIST}>
+      <div role="rowgroup" className={LIST}>
         {reviewers.slice(0, max).map((reviewer, i) => (
-          <li
+          <div
             role="row"
             aria-rowindex={i + 2}
             key={identityKey(reviewer.provider, reviewer.username)}
@@ -198,9 +198,9 @@ export function Reviewers({ reviewers, max }: { reviewers: ReviewerStat[]; max: 
               {" / "}
               {reviewer.commented}
             </span>
-          </li>
+          </div>
         ))}
-      </ul>
+      </div>
     </div>
   );
 }

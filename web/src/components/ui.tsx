@@ -16,8 +16,8 @@ const TONE: Record<Tone, string> = {
   urgent: "bg-attention/15 text-attention ring-attention/30",
   warn: "bg-severe/15 text-severe ring-severe/30",
   good: "bg-success/15 text-success ring-success/30",
-  bad: "bg-danger/15 text-danger ring-danger/30",
-  info: "bg-accent/15 text-accent ring-accent/30",
+  bad: "bg-danger/10 text-danger ring-danger/30",
+  info: "bg-accent/10 text-accent ring-accent/30",
   mute: "bg-fg-muted/10 text-fg-muted ring-fg-muted/20",
 };
 
@@ -69,7 +69,7 @@ export function Pill({
       title={title}
       className={`inline-flex h-8 items-center rounded-md border px-3 font-sans text-chip leading-none transition-colors ${
         active
-          ? "border-accent/60 bg-accent/15 text-accent"
+          ? "border-accent/60 bg-accent/10 text-accent"
           : "border-border text-fg-muted hover:border-fg-muted hover:bg-surface hover:text-fg"
       }`}
     >

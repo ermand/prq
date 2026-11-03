@@ -32,19 +32,21 @@ const num = (n: number) => n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
 function Counts({
   repo,
+  cells = false,
 }: {
   repo: PersonInsight["repos"][number];
+  cells?: boolean;
 }) {
   return (
     <>
-      <span className="w-16 shrink-0 text-right font-mono text-num text-fg">{num(repo.opened)}</span>
-      <span className="w-16 shrink-0 text-right font-mono text-num text-fg-muted">{num(repo.merged)}</span>
-      <span className="w-16 shrink-0 text-right font-mono text-num text-fg-muted">{num(repo.closed)}</span>
-      <span className="w-16 shrink-0 text-right font-mono text-num text-accent">
+      <span role={cells ? "cell" : undefined} className="w-16 shrink-0 text-right font-mono text-num text-fg">{num(repo.opened)}</span>
+      <span role={cells ? "cell" : undefined} className="w-16 shrink-0 text-right font-mono text-num text-fg-muted">{num(repo.merged)}</span>
+      <span role={cells ? "cell" : undefined} className="w-16 shrink-0 text-right font-mono text-num text-fg-muted">{num(repo.closed)}</span>
+      <span role={cells ? "cell" : undefined} className="w-16 shrink-0 text-right font-mono text-num text-accent">
         {repo.reviews === 0 ? "—" : num(repo.reviews)}
       </span>
-      <span className="w-20 shrink-0 text-right font-mono text-num text-success">{num(repo.additions)}</span>
-      <span className="w-20 shrink-0 text-right font-mono text-num text-danger">{num(repo.deletions)}</span>
+      <span role={cells ? "cell" : undefined} className="w-20 shrink-0 text-right font-mono text-num text-success">{num(repo.additions)}</span>
+      <span role={cells ? "cell" : undefined} className="w-20 shrink-0 text-right font-mono text-num text-danger">{num(repo.deletions)}</span>
     </>
   );
 }
@@ -62,7 +64,7 @@ function Head() {
       <span role="columnheader" className="w-16 shrink-0 text-right">reviews</span>
       <span role="columnheader" className="w-20 shrink-0 text-right">+lines</span>
       <span role="columnheader" className="w-20 shrink-0 text-right">−lines</span>
-      <span role="columnheader" className="w-11 shrink-0" />
+      <span role="columnheader" className="relative w-11 shrink-0"><span className="sr-only">Open on forge</span></span>
     </div>
   );
 }
@@ -94,10 +96,8 @@ function ForgeEdge({ provider, repo }: { provider: Provider; repo: string }) {
 /** A — name opens prq; ↗ opens the forge. */
 export function ForgeVariantA({ person }: { person: PersonInsight }) {
   return (
-    <div role="table" aria-label="Projects this person worked on" className="mt-4">
-      <p className="mb-2 font-mono text-meta text-fg-subtle">
-        state variant=A n={person.repos.length} first={forgeRepoUrl(person.repos[0]!.provider, person.repos[0]!.repo)}
-      </p>
+    <div className="mt-4 overflow-x-auto">
+    <div role="table" aria-label="Projects this person worked on" className="min-w-[48rem]">
       <Head />
       <ul role="presentation">
         {person.repos.map((repo) => (
@@ -106,7 +106,7 @@ export function ForgeVariantA({ person }: { person: PersonInsight }) {
               role="row"
               className={`${SUBTABLE_ROW} relative flex items-center gap-3 border-b border-border-muted hover:bg-surface`}
             >
-              <span className="pointer-events-none flex min-w-0 flex-1 items-center gap-1.5">
+              <span role="cell" className="pointer-events-none flex min-w-0 flex-1 items-center gap-1.5">
                 <Link
                   to="/repos"
                   search={{ r: `${repo.provider}:${repo.repo}` }}
@@ -116,12 +116,15 @@ export function ForgeVariantA({ person }: { person: PersonInsight }) {
                 <span className="font-mono text-meta text-fg-subtle">{providerLabel(repo.provider)}</span>
                 <RepoPath path={repo.repo} />
               </span>
-              <Counts repo={repo} />
-              <ForgeEdge provider={repo.provider} repo={repo.repo} />
+              <Counts repo={repo} cells />
+              <span role="cell" className="flex w-11 shrink-0">
+                <ForgeEdge provider={repo.provider} repo={repo.repo} />
+              </span>
             </div>
           </li>
         ))}
       </ul>
+    </div>
     </div>
   );
 }
@@ -130,9 +133,6 @@ export function ForgeVariantA({ person }: { person: PersonInsight }) {
 export function ForgeVariantB({ person }: { person: PersonInsight }) {
   return (
     <div className="mt-4">
-      <p className="mb-2 font-mono text-meta text-fg-subtle">
-        state variant=B n={person.repos.length}
-      </p>
       <ul>
         {person.repos.map((repo) => {
           const href = forgeRepoUrl(repo.provider, repo.repo);
@@ -174,9 +174,6 @@ export function ForgeVariantB({ person }: { person: PersonInsight }) {
 export function ForgeVariantC({ person }: { person: PersonInsight }) {
   return (
     <div className="mt-4">
-      <p className="mb-2 font-mono text-meta text-fg-subtle">
-        state variant=C n={person.repos.length}
-      </p>
       <ul>
         {person.repos.map((repo) => {
           const href = forgeRepoUrl(repo.provider, repo.repo);

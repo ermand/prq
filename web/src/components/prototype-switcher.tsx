@@ -41,11 +41,11 @@ export function PrototypeSwitcher({
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      if (e.metaKey || e.ctrlKey || e.altKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
       const t = e.target;
       if (
         t instanceof HTMLElement &&
-        (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)
+        (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)
       ) {
         return;
       }
@@ -57,7 +57,7 @@ export function PrototypeSwitcher({
   }, [current]);
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-50 flex justify-center">
+    <div role="region" aria-label="Layout previews" className="pointer-events-none fixed inset-x-0 bottom-4 z-50 flex justify-center">
       <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-fg bg-canvas px-2 py-1 font-sans text-chip text-fg shadow-lg">
         <button
           type="button"
