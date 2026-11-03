@@ -298,25 +298,25 @@ export interface Narrowed {
 }
 
 /**
- * Asks one question of the whole fleet — "which of you has anything newer?" —
+ * Asks one question of the whole fleet — "how recently did each of you move?" —
  * and returns only the projects worth reading.
  *
- * **Cost 1 and about two seconds for 32 repositories**, measured, against one
- * request per project without it. On the driver's fleet at a two-hour floor it
- * named 4 of 32, so 28 projects' worth of requests never happened. This is the
- * answer to the obvious objection to an incremental census: it still had to ask
- * every project whether anything had changed, and most of them had nothing to
- * say because their pull requests were merged and finished months ago.
+ * **Cost 1 and a few seconds for up to a hundred repositories**, measured,
+ * against one request per project without it. On the driver's fleet at a
+ * two-hour floor 4 of 32 had moved, so 28 projects' worth of requests never
+ * happened. This is the answer to the obvious objection to an incremental
+ * census: it still had to ask every project whether anything had changed, and
+ * most of them had nothing to say because their pull requests were merged and
+ * finished months ago.
  *
- * Three rules keep it honest:
+ * Two rules keep it honest:
  *
  * - **A project with no watermark is always read.** Nothing is trusted about it,
  *   so there is nothing to rule out.
- * - **Each project is compared against its own watermark**, not the shared floor
- *   the probe had to use, which is the whole reason the probe reports the newest
- *   instant per project rather than a bare set of names.
- * - **A probe that cannot see everything rules nothing out.** Past the search cap
- *   it reports `complete: false` and every project is read.
+ * - **Each project is compared against its own watermark**, which is why the
+ *   probe reports the newest instant per project rather than a bare set of names
+ *   — and why one project left stale for a month no longer drags the whole
+ *   fleet's question back with it.
  *
  * GitLab is passed through untouched: it has no equivalent one-request probe that
  * has been verified, and its census walks whole regardless.
@@ -334,27 +334,16 @@ export async function narrowToMoved(
   const github = projects.github ?? [];
   const trusted = github.filter((repo) => watermarks[`github:${repo}`] != null);
   const untrusted = github.filter((repo) => watermarks[`github:${repo}`] == null);
-  const result: Narrowed = {
-    projects: { github, gitlab: projects.gitlab ?? [] },
-    skipped: [],
-    probed: false,
-  };
   // One project to rule out is not worth a request of its own to rule it out
   // with: the probe would cost exactly what reading it costs.
-  if (trusted.length < 2) return result;
+  if (trusted.length < 2) {
+    return { projects: { github, gitlab: projects.gitlab ?? [] }, skipped: [], probed: false };
+  }
 
-  // The oldest watermark among them, because one search takes one floor. A
-  // project whose own watermark is newer may come back named when it has nothing
-  // new *for itself*; the per-project comparison below is what catches that.
-  const floor = trusted
-    .map((repo) => watermarks[`github:${repo}`]!)
-    .reduce((oldest, at) => (at < oldest ? at : oldest));
-  const moved = await probeMoved(trusted, await githubToken(), floor, signal);
-  if (!moved.complete) return result;
-
+  const latest = await probeMoved(trusted, await githubToken(), signal);
   const worth = trusted.filter((repo) => {
-    const latest = moved.latest[repo];
-    return latest !== undefined && latest > watermarks[`github:${repo}`]!;
+    const at = latest[repo];
+    return at !== undefined && at > watermarks[`github:${repo}`]!;
   });
   return {
     projects: { github: [...untrusted, ...worth], gitlab: projects.gitlab ?? [] },

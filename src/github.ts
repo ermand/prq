@@ -36,10 +36,11 @@ import {
   buildSearchQuery,
   CENSUS_QUERY,
   CENSUS_INDEX_QUERY,
-  CENSUS_PROBE_QUERY,
   CENSUS_SEARCH_QUERY,
   censusCost,
   isValidRepo,
+  pointCost,
+  PROBE_BATCH,
   scanCost,
   SCAN_FILTERS,
   SCAN_QUERY,
@@ -68,9 +69,23 @@ import {
 } from "./traffic";
 
 const ENDPOINT = "https://api.github.com/graphql";
-const PAGE_SIZE = 100;
-/** Guards against an unexpectedly huge result set; the filters keep us far below. */
-const MAX_PAGES = 10;
+/**
+ * Fifty, not a hundred, and the arithmetic is what decided it.
+ *
+ * `scanCost(50)` is **1** point and `scanCost(100)` is **2**, so a filter with
+ * fifty or fewer results pays half at this size and a larger one pays exactly
+ * the same over two pages. What a hundred bought was a 502: from 2026-09-25 on,
+ * nearly every sync's `involves:@me` half timed out at `first: 100` after ~11s,
+ * billed its declared 2 points plus GitHub's 10-point surcharge, and then
+ * succeeded at 50 anyway. That was 1 request, ~11s and 12 points of every sync
+ * spent learning the same thing again.
+ */
+const PAGE_SIZE = 50;
+/**
+ * Guards against an unexpectedly huge result set; the filters keep us far below.
+ * 20 pages of 50 is the same 1000-result ceiling ten pages of 100 were.
+ */
+const MAX_PAGES = 20;
 
 export interface ScanResult {
   viewer: string;
@@ -323,8 +338,8 @@ async function runFilter(
   let remaining = Number.POSITIVE_INFINITY;
   let total = 0;
   let truncated: FilterResult["truncated"] = null;
-  // The scan page is the heavier of the two queries — cost 2, and 201 connections
-  // — so it is the one most likely to be asked for less.
+  // The scan page is the heavier of the two queries — 101 connections at
+  // `first: 50` — so it is the one most likely to be asked for less.
   let size = PAGE_SIZE;
 
   for (let page = 0; page < MAX_PAGES; page++) {
@@ -492,18 +507,14 @@ interface CensusSearchResponse {
   };
 }
 
-interface CensusProbeResponse {
-  rateLimit: { cost: number; remaining: number } | null;
-  search: {
-    issueCount: number;
-    pageInfo: { hasNextPage: boolean; endCursor: string | null };
-    nodes?: Array<{
-      number?: number;
-      updatedAt?: string | null;
-      repository?: { nameWithOwner?: string | null } | null;
-    } | null> | null;
-  };
-}
+/**
+ * One `r<i>` alias per project probed. `rateLimit` rides beside them and is not
+ * read here: the transport has already logged it.
+ */
+type CensusProbeResponse = Record<
+  string,
+  { pullRequests?: { nodes?: Array<{ updatedAt?: string | null } | null> | null } | null } | null
+>;
 
 interface CensusIndexResponse {
   rateLimit: { cost: number; remaining: number } | null;
@@ -842,69 +853,42 @@ export async function indexRepoCensus(
   return null;
 }
 
-/** Which projects have moved since `floor`, and whether the answer is complete. */
-export interface Moved {
-  /** Project path to the newest instant the probe saw in it. */
-  latest: Record<string, string>;
-  /**
-   * False when the probe could not see everything — past the search cap — so the
-   * caller must assume every project may have moved rather than trusting a
-   * prefix.
-   */
-  complete: boolean;
-}
-
 /**
- * Asks, in one request for the whole fleet, which projects have anything newer
- * than `floor`.
+ * How recently each project moved, in one request per hundred projects.
  *
- * This is the cheapest question in the tool: **cost 1 and 1.97s across 32
- * repositories**, measured, and against a two-hour floor it named four of them.
- * The other twenty-eight are twenty-eight requests that do not happen — which is
- * the entire point, because a project whose pull requests have all been merged
- * and untouched for months has nothing to say and should not be asked.
+ * This is the cheapest question in the tool: **cost 1 and 2.8–4.7s across 57
+ * repositories**, measured. A project whose pull requests have all been merged
+ * and untouched for months has nothing to say, and comparing this answer against
+ * its watermark is what keeps it from being asked.
  *
- * It answers with the newest instant seen per project rather than a bare set, so
- * the caller can compare against **each project's own** watermark instead of the
- * shared floor the probe had to use.
+ * It answers with the newest instant per project rather than a bare set, so the
+ * caller compares against **each project's own** watermark. A project with no
+ * pull requests at all is absent, and so is never read.
  */
 export async function probeMoved(
   repos: string[],
   token: string,
-  floor: string,
   signal?: AbortSignal,
-): Promise<Moved> {
+): Promise<Record<string, string>> {
   const latest: Record<string, string> = {};
-  if (repos.length === 0) return { latest, complete: true };
-  const q = buildCensusProbe(repos, canonicalTime(floor));
-  let after: string | null = null;
-
-  for (let page = 0; page < CENSUS_MAX_PAGES; page++) {
+  for (let start = 0; start < repos.length; start += PROBE_BATCH) {
     signal?.throwIfAborted();
-    const data: CensusProbeResponse = await post<CensusProbeResponse>(
+    const batch = repos.slice(start, start + PROBE_BATCH);
+    const { query, variables } = buildCensusProbe(batch);
+    const data = await post<CensusProbeResponse>(
       token,
-      CENSUS_PROBE_QUERY,
-      { q, first: CENSUS_PAGE_SIZE, after },
-      { name: "census-probe", cost: thinCost() },
+      query,
+      variables,
+      // One `pullRequests(first: 1)` connection per project.
+      { name: "census-probe", cost: pointCost(batch.length) },
       signal,
     );
-    // Past the cap the probe cannot rule anything out, and a probe that rules
-    // out a project wrongly skips it for ever. Say so instead.
-    if (page === 0 && data.search.issueCount > SEARCH_CAP) return { latest, complete: false };
-
-    for (const node of data.search.nodes ?? []) {
-      const repo = node?.repository?.nameWithOwner;
-      const at = toTime(node?.updatedAt);
-      if (typeof repo !== "string" || repo === "" || at === null) continue;
-      const seen = latest[repo];
-      if (seen === undefined || at > seen) latest[repo] = at;
-    }
-
-    const { hasNextPage, endCursor } = data.search.pageInfo;
-    if (!hasNextPage || !endCursor) return { latest, complete: true };
-    after = endCursor;
+    batch.forEach((repo, i) => {
+      const at = toTime(data[`r${i}`]?.pullRequests?.nodes?.[0]?.updatedAt);
+      if (at !== null) latest[repo] = at;
+    });
   }
-  return { latest, complete: false };
+  return latest;
 }
 
 /** The GitHub half of the census seam. */
