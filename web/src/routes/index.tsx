@@ -9,11 +9,11 @@
  * you did not ask for cannot destroy the diff.
  */
 
-import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
+import { createFileRoute, Link, useLoaderData, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { byPr } from "../../../src/changes";
 import { flatten, groupIntoBuckets } from "../../../src/domain";
-import { matchesFilter, relativeAge } from "../../../src/render";
+import { matchesFilter } from "../../../src/render";
 import { DetailDrawer } from "../components/detail-drawer";
 import { boardRowId, Row } from "../components/row";
 import { BUCKET_TONE, Button, Pill } from "../components/ui";
@@ -25,6 +25,7 @@ import {
   ToolbarSummary,
 } from "../components/chrome";
 import { PAGE_FRAME, TABLE_HEADER, TOOLBAR_CONTROL } from "../components/system";
+import { SyncAges } from "../components/sync-status";
 import { getBoard, runSync } from "../server/board";
 import { VariantB, VariantC } from "../components/board-prototype";
 import { PulseSummary } from "../components/pulse-summary";
@@ -72,6 +73,7 @@ export const Route = createFileRoute("/")({
 
 function Board() {
   const board = Route.useLoaderData();
+  const syncStatus = useLoaderData({ from: "__root__" });
   const { q, flat, pr: selectedId, changed, prov, nodraft, variant } = Route.useSearch();
   const navigate = Route.useNavigate();
   const router = useRouter();
@@ -220,8 +222,12 @@ function Board() {
           {filtered ? `${visible.length} of ${board.prs.length} open` : `${board.prs.length} open`}
           {" · "}
           {board.projects.length} project{board.projects.length === 1 ? "" : "s"}
-          {board.lastSync !== null && (
-            <> {" · "}synced {relativeAge(board.lastSync, now)} ago</>
+          {/* The bar shows these from `md` up; below it, they live here. */}
+          {syncStatus !== null && syncStatus.forges.length > 0 && (
+            <span className="md:hidden">
+              {" · "}
+              <SyncAges status={syncStatus} className="inline-flex flex-wrap" />
+            </span>
           )}
         </ToolbarSummary>
 

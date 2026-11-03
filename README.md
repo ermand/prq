@@ -179,6 +179,13 @@ that does nothing.
 The Sync button fetches updates. Settings and profile controls write local tracking
 and identity records; outbound links open GitHub or GitLab without changing a PR.
 
+**When you last synced is in the bar on every page**, once per forge:
+`Last sync · GitHub 20m ago · GitLab 68d ago`. The ages tick while the page is
+open, the exact time is on hover, and a board older than a day is marked stale.
+They are kept apart on purpose. One age, taken from the older baseline, read
+`synced 68d ago` for a GitHub board synced that morning, because GitLab's
+credential had expired. Below 768px the ages move into the board's summary line.
+
 Reloading is safe, and slightly better than the TUI: changes are persisted, so a
 refresh re-reads the diff instead of losing it.
 

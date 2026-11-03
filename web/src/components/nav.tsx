@@ -1,7 +1,9 @@
 /** Primary navigation stays fully visible at the narrowest supported width. */
 
 import { Link } from "@tanstack/react-router";
+import type { SyncStatus } from "../server/board";
 import { Mark } from "./mark";
+import { SyncAges } from "./sync-status";
 import { APP_NAV, PAGE_FRAME } from "./system";
 
 const TABS = [
@@ -11,7 +13,7 @@ const TABS = [
   { to: "/settings", label: "Settings", hint: "which projects prq tracks" },
 ] as const;
 
-export function Nav() {
+export function Nav({ status }: { status: SyncStatus | null }) {
   return (
     <nav className={APP_NAV} aria-label="Primary">
       <div className={`${PAGE_FRAME} flex h-full items-center gap-2 sm:gap-6`}>
@@ -42,9 +44,9 @@ export function Nav() {
             </li>
           ))}
         </ul>
-        <span className="ml-auto hidden text-meta text-fg-muted md:inline">
-          Local workspace
-        </span>
+        {/* From `md` up. Below it the tabs need the width, and the board's own
+            summary carries the same ages instead. */}
+        {status !== null && <SyncAges status={status} className="ml-auto hidden md:inline-flex" />}
       </div>
     </nav>
   );
