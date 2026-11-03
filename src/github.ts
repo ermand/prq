@@ -82,6 +82,14 @@ const ENDPOINT = "https://api.github.com/graphql";
  * billed its declared 2 points plus GitHub's 10-point surcharge, and then
  * succeeded at 50 anyway. That was 1 request, ~11s and 12 points of every sync
  * spent learning the same thing again.
+ *
+ * What sets a page's time is how many pull requests are on it, not which fields
+ * they carry. Measured 2026-11-03 on `involves:@me`, median of three: 25 per
+ * page took 2.6s, 50 took 5.4s, 74 took 7.0s, and 100 timed out past 10s.
+ * Dropping any single field from `PR_FIELDS` saved at most ~1.2s, inside the
+ * ±1.5s noise; all the nested fields together were ~3.7s of the 5.4s. So more
+ * open pull requests mean more pages, not slower ones. If a 502 comes back,
+ * this constant is what to shrink, not the field list.
  */
 const PAGE_SIZE = 50;
 /**
