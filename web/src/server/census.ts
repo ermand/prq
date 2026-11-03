@@ -17,7 +17,6 @@ import {
   isBot,
   resolvePeople,
   type CensusPr,
-  type CensusReview,
   type Person,
 } from "../../../src/census";
 import type { Precision, Provider } from "../../../src/domain";
@@ -29,7 +28,7 @@ import {
   type StateCounts,
 } from "../../../src/insights";
 import { withStore } from "./with-store";
-import type { Store } from "../../../src/store";
+import type { CensusRun, Store } from "../../../src/store";
 
 /**
  * Review timestamps exist on GitHub and not on GitLab, so latency is exact on
@@ -117,12 +116,13 @@ export interface PersonDetailPayload {
 }
 
 /** The oldest census time, or null when nothing has been censused. */
-function oldestCensus(store: Store): string | null {
-  const times = store
-    .censusRuns()
-    .map((run) => run.at.toISOString())
-    .sort();
-  return times[0] ?? null;
+function oldestCensus(runs: CensusRun[]): string | null {
+  let oldest: string | null = null;
+  for (const run of runs) {
+    const at = run.at.toISOString();
+    if (oldest === null || at < oldest) oldest = at;
+  }
+  return oldest;
 }
 
 function peopleOf(store: Store, rules: { label: string; aliases: { provider: Provider; username: string }[] }[]) {
@@ -132,27 +132,21 @@ function peopleOf(store: Store, rules: { label: string; aliases: { provider: Pro
   );
 }
 
-/**
- * One predicate, used by every census read. Removing a project untracks it and
- * keeps its rows — so this is what makes the removal visible everywhere at once,
- * and what lets a re-add restore the history without the ~2m21s a census costs.
- */
-function trackedFilter(store: Store): (row: { provider: Provider; repo: string }) => boolean {
-  const keys = new Set(store.projects().map((p) => `${p.provider}:${p.path}`));
-  return (row) => keys.has(`${row.provider}:${row.repo}`);
-}
 
 export const getRepos = createServerFn({ method: "GET" }).handler(() =>
   withStore((store, { people: rules }): ReposPayload => {
     const tracked = store.projects();
-    const trackedKeys = new Set(tracked.map((p) => `${p.provider}:${p.path}`));
     // Only tracked rows count anywhere. Removing a project untracks it and keeps
     // its history on disk, so an unfiltered read would keep showing a project
     // the driver has stopped following.
-    const prs = store.censusPrs().filter((pr) => trackedKeys.has(`${pr.provider}:${pr.repo}`));
+    const prs = store.censusPrs({ trackedOnly: true });
     const runs = store.censusRuns();
+    const runsByKey = new Map(runs.map((run) => [`${run.provider}:${run.repo}`, run]));
+    const totals: StateCounts = { open: 0, merged: 0, closed: 0, total: 0 };
     const byKey = new Map<string, CensusPr[]>();
     for (const pr of prs) {
+      totals[pr.state]++;
+      totals.total++;
       const key = `${pr.provider}:${pr.repo}`;
       const bucket = byKey.get(key);
       if (bucket) bucket.push(pr);
@@ -165,14 +159,9 @@ export const getRepos = createServerFn({ method: "GET" }).handler(() =>
     // census time instead.
     const repos: RepoRow[] = tracked.map((project) => {
       const key = `${project.provider}:${project.path}`;
-      const run = runs.find((r) => r.provider === project.provider && r.repo === project.path);
+      const run = runsByKey.get(key);
       const rows = byKey.get(key) ?? [];
-      const counts: StateCounts = {
-        open: rows.filter((r) => r.state === "open").length,
-        merged: rows.filter((r) => r.state === "merged").length,
-        closed: rows.filter((r) => r.state === "closed").length,
-        total: rows.length,
-      };
+      const counts: StateCounts = { open: 0, merged: 0, closed: 0, total: rows.length };
       // Bots excluded: `dependabot` authored 126 pull requests across two of
       // these projects, and counting a dependency updater under a column headed
       // "people" is the same lie the roster refuses to tell. A project is
@@ -180,6 +169,7 @@ export const getRepos = createServerFn({ method: "GET" }).handler(() =>
       const authors = new Set<string>();
       let lastActivity: string | null = null;
       for (const row of rows) {
+        counts[row.state]++;
         if (row.author !== "" && !isBot(row.author)) authors.add(row.author);
         if (lastActivity === null || row.updatedAt > lastActivity) lastActivity = row.updatedAt;
       }
@@ -201,13 +191,8 @@ export const getRepos = createServerFn({ method: "GET" }).handler(() =>
 
     return {
       repos,
-      totals: {
-        open: prs.filter((r) => r.state === "open").length,
-        merged: prs.filter((r) => r.state === "merged").length,
-        closed: prs.filter((r) => r.state === "closed").length,
-        total: prs.length,
-      },
-      censusAt: oldestCensus(store),
+      totals,
+      censusAt: oldestCensus(runs),
       // Humans, not accounts. Counting identities here read 30 while the roster
       // read 29, because one had merged the driver's two forge logins and the
       // other had not — two pages disagreeing about the same quantity.
@@ -285,9 +270,8 @@ export const getPeople = createServerFn({ method: "GET" }).handler(() =>
     const { people, of } = peopleOf(store, rules);
     // Tracked only, matching the projects page exactly. Two pages disagreeing
     // about a count is the bug this single rule exists to prevent.
-    const onTracked = trackedFilter(store);
-    const prs = store.censusPrs().filter(onTracked);
-    const reviews = store.censusReviews().filter(onTracked);
+    const prs = store.censusPrs({ trackedOnly: true });
+    const reviews = store.censusReviews({ trackedOnly: true });
 
     const tally = new Map<
       string,
@@ -351,7 +335,7 @@ export const getPeople = createServerFn({ method: "GET" }).handler(() =>
         b.opened + b.reviews - (a.opened + a.reviews) || a.label.localeCompare(b.label),
     );
 
-    return { people: rows, censusAt: oldestCensus(store), empty: rows.length === 0 };
+    return { people: rows, censusAt: oldestCensus(store.censusRuns()), empty: rows.length === 0 };
   }),
 );
 
@@ -366,12 +350,10 @@ export const getPerson = createServerFn({ method: "GET" })
       const person = people.find((p) => p.id === id);
       if (person === undefined) return { insight: null };
 
-      // Only this person's rows for the acts they performed, but every row for
-      // the reviews they *received* — those live on other people's pull
-      // requests. Cheap enough to read the whole census at this size.
-      const onTracked = trackedFilter(store);
-      const prs: CensusPr[] = store.censusPrs().filter(onTracked);
-      const reviews: CensusReview[] = store.censusReviews().filter(onTracked);
+      // Received reviews live on other people's pull requests, so insight needs
+      // the tracked census rather than only the acts this person performed.
+      const prs = store.censusPrs({ trackedOnly: true });
+      const reviews = store.censusReviews({ trackedOnly: true });
 
       // Exact only when every forge this person works on records timestamps. One
       // GitLab account is enough to make a merged latency figure a half-truth.

@@ -1368,6 +1368,55 @@ describe("tracked projects", () => {
     expect(store.censusPrs({ repo: "org/repo" })).toHaveLength(1);
     store.close();
   });
+
+  test("tracked census reads include inactive projects, compose filters and retain removed history", async () => {
+    const store = await mem();
+    try {
+      // Insert reviews in a different order from the PR reader's project order.
+      for (const [provider, repo] of [
+        ["github", "org/repo"],
+        ["gitlab", "org/repo"],
+        ["github", "org/other"],
+      ] as const) {
+        store.addProject(provider, repo, AT);
+        store.writeCensus(
+          census({
+            provider,
+            repo,
+            prs: [censusPr({ provider, repo }), censusPr({ provider, repo, number: 2, author: "carol" })],
+            reviews: [
+              censusReview({ provider, repo }),
+              censusReview({ provider, repo, number: 2, reviewer: "dana" }),
+            ],
+          }),
+          AT,
+        );
+      }
+      store.setProjectActive("github", "org/other", false);
+      store.removeProject("gitlab", "org/repo");
+
+      const allPrs = store.censusPrs();
+      const allReviews = store.censusReviews();
+      const trackedPrs = allPrs.filter((pr) => pr.provider === "github");
+      const trackedReviews = allReviews.filter((review) => review.provider === "github");
+      expect(store.censusPrs({ trackedOnly: true })).toEqual(trackedPrs);
+      expect(store.censusReviews({ trackedOnly: true })).toEqual(trackedReviews);
+      expect(store.censusPrs({ trackedOnly: true, provider: "gitlab", repo: "org/repo" })).toEqual([]);
+      expect(store.censusReviews({ trackedOnly: true, provider: "gitlab", repo: "org/repo" })).toEqual([]);
+      expect(store.censusPrs({ trackedOnly: true, provider: "github", repo: "org/other", author: "carol" }))
+        .toEqual([censusPr({ repo: "org/other", number: 2, author: "carol" })]);
+      expect(store.censusReviews({ trackedOnly: true, provider: "github", repo: "org/other", reviewer: "dana" }))
+        .toEqual([censusReview({ repo: "org/other", number: 2, reviewer: "dana" })]);
+      expect(store.censusPrs({ provider: "gitlab" }).map((pr) => pr.number)).toEqual([1, 2]);
+      expect(store.censusReviews({ provider: "gitlab" }).map((review) => review.reviewer)).toEqual(["bob", "dana"]);
+
+      store.addProject("gitlab", "org/repo", LATER);
+      expect(store.censusPrs({ trackedOnly: true })).toEqual(allPrs);
+      expect(store.censusReviews({ trackedOnly: true })).toEqual(allReviews);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("seeding from a config file", () => {

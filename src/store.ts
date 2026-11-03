@@ -1364,24 +1364,29 @@ export class Store {
 
   /**
    * Census rows, ordered by project and number.
+   * `trackedOnly` excludes retained untracked history before hydration. Inactive
+   * projects remain tracked, so their rows still count.
    *
    * Rows that cannot be a `CensusPr` are dropped rather than repaired: the same
    * rule `storedPrs` follows, for the same reason — a stored `url` reaches both a
    * spawned `open` and an OSC 8 escape sequence.
    */
   censusPrs(
-    filter: { provider?: Provider; repo?: string; author?: string } = {},
+    filter: { provider?: Provider; repo?: string; author?: string; trackedOnly?: boolean } = {},
   ): CensusPr[] {
     const { where, args } = clauses([
-      ["provider", filter.provider],
-      ["repo", filter.repo],
-      ["author", filter.author],
+      ["census_pr.provider", filter.provider],
+      ["census_pr.repo", filter.repo],
+      ["census_pr.author", filter.author],
     ]);
+    const tracked = filter.trackedOnly
+      ? " JOIN project ON project.provider = census_pr.provider AND project.path = census_pr.repo"
+      : "";
     return this.db
       .query<
         CensusPrRow,
         string[]
-      >(`SELECT * FROM census_pr${where} ORDER BY provider, repo, number`)
+      >(`SELECT census_pr.* FROM census_pr${tracked}${where} ORDER BY census_pr.provider, census_pr.repo, census_pr.number`)
       .all(...args)
       .map((row) => ({
         provider: row.provider as Provider,
@@ -1404,17 +1409,20 @@ export class Store {
       .filter(isCensusPr);
   }
 
-  /** Review acts, in the order the provider reported them. */
+  /** Review acts in provider order; `trackedOnly` includes inactive projects. */
   censusReviews(
-    filter: { provider?: Provider; repo?: string; reviewer?: string } = {},
+    filter: { provider?: Provider; repo?: string; reviewer?: string; trackedOnly?: boolean } = {},
   ): CensusReview[] {
     const { where, args } = clauses([
-      ["provider", filter.provider],
-      ["repo", filter.repo],
-      ["reviewer", filter.reviewer],
+      ["census_review.provider", filter.provider],
+      ["census_review.repo", filter.repo],
+      ["census_review.reviewer", filter.reviewer],
     ]);
+    const tracked = filter.trackedOnly
+      ? " JOIN project ON project.provider = census_review.provider AND project.path = census_review.repo"
+      : "";
     return this.db
-      .query<CensusReviewRow, string[]>(`SELECT * FROM census_review${where} ORDER BY rowid`)
+      .query<CensusReviewRow, string[]>(`SELECT census_review.* FROM census_review${tracked}${where} ORDER BY census_review.rowid`)
       .all(...args)
       .flatMap((row) =>
         isProvider(row.provider) && isAct(row.act) && typeof row.number === "number"
