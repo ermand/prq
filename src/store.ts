@@ -1626,20 +1626,26 @@ export class Store {
    * file, no leader election and nothing to clean up. A claim older than
    * `CLAIM_TIMEOUT_MS` is treated as abandoned, which is what a killed drainer
    * leaves behind.
+   *
+   * `only` narrows the claim to one provider and one kind of read, which is how
+   * a drainer gathers a group of jobs one request can answer.
    */
-  claimJob(by: string, now: Date): QueuedJob | null {
+  claimJob(by: string, now: Date, only?: { provider: Provider; whole: boolean }): QueuedJob | null {
     const iso = now.toISOString();
     const stale = new Date(now.getTime() - CLAIM_TIMEOUT_MS).toISOString();
+    const due = `(not_before IS NULL OR not_before <= ?) AND (claimed_at IS NULL OR claimed_at <= ?)`;
     this.db.run("BEGIN IMMEDIATE");
     try {
-      const row = this.db
-        .query<JobRow, [string, string]>(
-          `SELECT * FROM job
-            WHERE (not_before IS NULL OR not_before <= ?)
-              AND (claimed_at IS NULL OR claimed_at <= ?)
-            ORDER BY id LIMIT 1`,
-        )
-        .get(iso, stale);
+      const row =
+        only === undefined
+          ? this.db
+              .query<JobRow, [string, string]>(`SELECT * FROM job WHERE ${due} ORDER BY id LIMIT 1`)
+              .get(iso, stale)
+          : this.db
+              .query<JobRow, [string, string, string, number]>(
+                `SELECT * FROM job WHERE ${due} AND provider = ? AND whole = ? ORDER BY id LIMIT 1`,
+              )
+              .get(iso, stale, only.provider, only.whole ? 1 : 0);
       if (row === null) {
         this.db.run("COMMIT");
         return null;

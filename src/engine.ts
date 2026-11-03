@@ -9,7 +9,7 @@
  * unreachable freezes only its own diff.
  */
 
-import type { CensusClient } from "./census";
+import type { CensusClient, RepoCensus } from "./census";
 import { diff, type Change } from "./changes";
 import { sanitize, type Provider, type PullRequest } from "./domain";
 import { github, githubCensus, githubToken, indexRepoCensus, probeMoved } from "./github";
@@ -367,7 +367,7 @@ export interface CensusOptions {
 }
 
 /**
- * Censuses every configured project, one at a time, committing each as it lands.
+ * Censuses every configured project, committing each as it lands.
  *
  * Sequential by design. GitHub's secondary rate limits punish concurrency far
  * harder than the primary budget this costs, and a project committed the moment
@@ -378,6 +378,11 @@ export interface CensusOptions {
  * build before v7 — is read whole, and so is every project under `rebuild`. The
  * provider decides whether it can honour the watermark at all and says so in
  * `scope`; the store then merges or replaces accordingly.
+ *
+ * Projects that have a watermark are first offered to the provider as a group
+ * (`readGrouped`), which on GitHub turns twenty one-page searches into one
+ * search. Whatever the group could not answer soundly is read on its own below,
+ * exactly as before.
  *
  * Reconciliation is not here: `reconcileAll` above is a sweep of its own, run
  * before a census rather than inside it, because "what still exists" and "what
@@ -400,6 +405,7 @@ export async function performCensus(
     watermarks[`${run.provider}:${run.repo}`] = run.watermark;
   }
   const done: CensusProgress[] = [];
+  const grouped = rebuild ? new Map<string, RepoCensus>() : await readGrouped(queue, watermarks, signal);
 
   try {
     for (const [i, { provider, repo }] of queue.entries()) {
@@ -407,7 +413,9 @@ export async function performCensus(
       const since = rebuild ? null : (watermarks[`${provider}:${repo}`] ?? null);
       let progress: CensusProgress;
       try {
-        const census = await CENSUS_CLIENTS[provider].censusRepo(repo, since, signal);
+        const census =
+          grouped.get(`${provider}:${repo}`) ??
+          (await CENSUS_CLIENTS[provider].censusRepo(repo, since, signal));
         store.writeCensus(census, new Date());
         progress = {
           provider,
@@ -463,4 +471,39 @@ export async function performCensus(
   }
 
   return done;
+}
+
+/**
+ * Every project that has a watermark, offered to its provider as one group.
+ *
+ * Keyed `provider:repo`; a project absent from the map is read on its own. A
+ * throw from the group is not recorded against anyone: each member's own read
+ * follows, meets the same wall, and reports it in its own words.
+ */
+async function readGrouped(
+  queue: Array<{ provider: Provider; repo: string }>,
+  watermarks: Record<string, string | null>,
+  signal?: AbortSignal,
+): Promise<Map<string, RepoCensus>> {
+  const out = new Map<string, RepoCensus>();
+  for (const provider of PROVIDER_ORDER) {
+    const client = CENSUS_CLIENTS[provider];
+    if (client.censusGroup === undefined) continue;
+    const members = queue.flatMap(({ provider: p, repo }) => {
+      const since = p === provider ? watermarks[`${provider}:${repo}`] : null;
+      return since == null ? [] : [{ repo, since }];
+    });
+    if (members.length < 2) continue;
+    let read: Array<RepoCensus | null>;
+    try {
+      read = await client.censusGroup(members, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      continue;
+    }
+    read.forEach((census, i) => {
+      if (census !== null) out.set(`${provider}:${members[i]!.repo}`, census);
+    });
+  }
+  return out;
 }

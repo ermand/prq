@@ -149,6 +149,17 @@ export interface CensusClient {
    * when null.
    */
   censusRepo(repo: string, since: string | null, signal?: AbortSignal): Promise<RepoCensus>;
+  /**
+   * Reads several projects that each have a watermark, incrementally, in as few
+   * requests as their combined movement allows. One entry per member, in member
+   * order: its `RepoCensus`, or null when it could not be read soundly as part
+   * of a group, in which case the caller reads that member on its own.
+   * Optional: a provider without a verified way to do this does not offer it.
+   */
+  censusGroup?(
+    members: Array<{ repo: string; since: string }>,
+    signal?: AbortSignal,
+  ): Promise<Array<RepoCensus | null>>;
 }
 
 /**

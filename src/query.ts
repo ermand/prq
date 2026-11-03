@@ -184,6 +184,50 @@ export function buildCensusSearch(repo: string, since: string): string {
 }
 
 /**
+ * How many projects one grouped census search covers. 57 per-project groups
+ * were measured accepted at 4069 characters; fifty leaves room.
+ */
+export const CENSUS_GROUP = 50;
+
+/**
+ * The incremental census for several projects at once: each project's moved
+ * pull requests, **each against its own watermark**, in one search.
+ *
+ * `ISSUE_ADVANCED` rather than `ISSUE`, because only GitHub's advanced search
+ * takes `OR` and parentheses, and that is what lets every project keep its own
+ * floor. One shared floor would have to be the oldest. That is the mistake the
+ * old change probe made: one stale project drags every other project's
+ * already-read history back into the result. Measured live: `backend` since
+ * 10-20 (75) and `admin-panel` since 11-01 (1) came back as exactly 76.
+ *
+ * `repository` is selected because the rows come back interleaved and have to
+ * be dealt back to the project they belong to.
+ */
+export const CENSUS_GROUP_QUERY = `
+query CensusGroup($q: String!, $first: Int!, $after: String) {
+  rateLimit { cost remaining }
+  search(query: $q, type: ISSUE_ADVANCED, first: $first, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { repository { nameWithOwner } ${CENSUS_PR_FIELDS} } }
+  }
+}`;
+
+/** `is:pr ((repo:a updated:>=A) OR (repo:b updated:>=B) …)`, every part validated. */
+export function buildCensusGroupSearch(members: Array<{ repo: string; since: string }>): string {
+  if (members.length === 0) throw new Error("no projects to search");
+  if (members.length > CENSUS_GROUP) {
+    throw new Error(`a grouped search covers at most ${CENSUS_GROUP} projects, not ${members.length}`);
+  }
+  const parts = members.map(({ repo, since }) => {
+    if (!isValidRepo(repo)) throw new Error(`not owner/name: ${JSON.stringify(repo)}`);
+    if (!INSTANT.test(since)) throw new Error(`not an instant: ${JSON.stringify(since)}`);
+    return `(repo:${repo} updated:>=${since})`;
+  });
+  return `is:pr (${parts.join(" OR ")})`;
+}
+
+/**
  * How many projects one change probe asks about. One `pullRequests(first: 1)`
  * connection each, so a hundred of them is still `pointCost(100)` — one point.
  */

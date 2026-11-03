@@ -267,6 +267,23 @@ it ruled nothing out: on 2026-10-27 that read all 54 projects, three of which
 had no pull requests at all. It is now one aliased `repository` lookup per
 project, a hundred to a request at cost 1, with no floor, no paging and no cap.
 
+**The projects that did move are then read together.** One search covers up to
+fifty of them, each project against its own watermark —
+`is:pr ((repo:a updated:>=A) OR (repo:b updated:>=B) …)`, which only GitHub's
+advanced search (`ISSUE_ADVANCED`) accepts — and the rows are dealt back out by
+repository. Replayed against the 2026-11-03 census, a week since the last one
+with 22 of 57 projects moved:
+
+| | Requests | Points | Wall |
+| --- | --- | --- | --- |
+| One search per project | 24 | 24 | ~70s |
+| **Grouped** | **5** | **5** | **21s** |
+
+Each project gets exactly the answer its own search would have given it. When the
+group cannot be read soundly as one, every member is read alone instead. That
+happens past the 1000-result cap, or when a row comes back under a repository
+nobody asked for, which means a rename or a transfer.
+
 Note what barely moved between the passes: **42 points against 1**. Points were
 never the constraint — the saving is time spent on the forge, which is what the
 limit that actually bites is measured in. Note also that a cold run is *slower*

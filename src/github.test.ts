@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MAX_PAGES, WATERMARK_MARGIN_MS } from "./census";
-import { githubCensus, indexRepoCensus, probeMoved, readRepoCensus, scan } from "./github";
+import { MAX_PAGES, SEARCH_CAP, WATERMARK_MARGIN_MS } from "./census";
+import {
+  githubCensus,
+  indexRepoCensus,
+  probeMoved,
+  readCensusGroup,
+  readRepoCensus,
+  scan,
+} from "./github";
 import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
@@ -379,6 +386,59 @@ interface SearchCensusSpec {
   hasNextPage?: boolean;
   endCursor?: string | null;
 }
+
+describe("the grouped census", () => {
+  const node = (repo: string, number: number) => ({ ...censusNode({ number }), repository: { nameWithOwner: repo } });
+
+  test("one search keeps every project's own floor", async () => {
+    // One shared floor would have to be the oldest, re-reading everything the
+    // newer projects already stored since then.
+    const queries = stubSearch(() => ({ nodes: [node("o/b", 4)] }));
+
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T02:00:00+02:00" },
+        { repo: "o/b", since: "2026-05-01T00:00:00Z" },
+      ],
+      "token",
+    );
+
+    expect(queries()).toEqual([
+      "is:pr ((repo:o/a updated:>=2026-04-01T00:00:00.000Z) OR (repo:o/b updated:>=2026-05-01T00:00:00.000Z))",
+    ]);
+    expect(read?.map((c) => [c.repo, c.scope, c.prs.map((pr) => pr.number)])).toEqual([
+      ["o/a", "incremental", []],
+      ["o/b", "incremental", [4]],
+    ]);
+  });
+
+  test("past the search cap it answers nothing rather than a prefix", async () => {
+    stubSearch(() => ({ nodes: [node("o/a", 1)], issueCount: SEARCH_CAP + 1 }));
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T00:00:00Z" },
+        { repo: "o/b", since: "2026-04-01T00:00:00Z" },
+      ],
+      "token",
+    );
+    expect(read).toBeNull();
+  });
+
+  test("a transport failure fails every member and keeps none of the rows", async () => {
+    stubSearch(() => new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 }));
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T00:00:00Z" },
+        { repo: "o/b", since: "2026-04-01T00:00:00Z" },
+      ],
+      "token",
+    );
+    expect(read?.map((c) => [c.repo, c.failed !== null, c.prs.length])).toEqual([
+      ["o/a", true, 0],
+      ["o/b", true, 0],
+    ]);
+  });
+});
 
 describe("the incremental census", () => {
   test("a watermark becomes one search, not a walk", async () => {
