@@ -7,7 +7,7 @@
 
 import type { Change } from "../../../src/changes";
 import type { Provider, PullRequest } from "../../../src/domain";
-import { oldestSync, viewersOf, type SyncOutcome } from "../../../src/engine";
+import { oldestSync, PROVIDER_ORDER, viewersOf, type SyncOutcome } from "../../../src/engine";
 
 export interface ProviderSummary {
   provider: Provider;
@@ -62,5 +62,31 @@ export function toPayload(
       baselineReset: p.baselineReset,
       failures: p.failures,
     })),
+  };
+}
+
+/** When each forge's board was last synced, for the bar every page shares. */
+export interface SyncStatus {
+  /** The server's clock, so SSR and hydration render the same age. */
+  now: string;
+  /**
+   * One per forge that has something to say: tracked projects or a stored
+   * sync. Each is shown on its own, unlike `BoardPayload.lastSync`: GitLab's
+   * credential expiring must not make a GitHub sync from this morning read as
+   * 68 days old, and it must not be hidden by it either.
+   */
+  forges: Array<{ provider: Provider; at: string | null }>;
+}
+
+export function toSyncStatus(
+  last: Record<Provider, { at: string } | null>,
+  projects: Record<Provider, string[]>,
+  now: Date,
+): SyncStatus {
+  return {
+    now: now.toISOString(),
+    forges: PROVIDER_ORDER
+      .filter((provider) => projects[provider].length > 0 || last[provider] !== null)
+      .map((provider) => ({ provider, at: last[provider]?.at ?? null })),
   };
 }

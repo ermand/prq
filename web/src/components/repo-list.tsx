@@ -36,23 +36,12 @@ import {
 } from "./system";
 
 /**
- * Shared by the header labels and every row, so the two cannot drift. Widths
- * are in `rem` because the root font-size scales with the viewport: at 3008px
- * these columns grow with the digits they hold instead of stranding them.
- *
- * The `min-w` is the floor below which this grid stops degrading and starts
- * losing columns, derived from the tracks above rather than picked: nine fixed
- * tracks sum to 35.5rem, the nine `gap-x-3` gutters add 6.75rem and `px-4`
- * adds 2rem, so the numbers alone need 44.25rem. Left at that, `minmax(0,1fr)`
- * resolves to zero below 708px and every project path renders 0px wide — which
- * is what was happening: at 320px the path column measured `clientWidth: 0`
- * while 379 elements sat past the right edge. The extra 3.75rem is the slack
- * the path has at 768px, the narrowest viewport the audit measured clean, so
- * the path never gets thinner than it already was there and nothing changes at
- * or above it — below it the region scrolls instead of dropping columns.
+ * Keep 14rem for the project name even when the table scrolls. A 3.75rem
+ * identity cell hid failed projects entirely behind their status badge.
+ * Fixed columns, gutters and padding take the remaining 44.25rem.
  */
 const COLS =
-  "grid min-w-[48rem] grid-cols-[2.5rem_minmax(0,1fr)_4rem_3.5rem_4.5rem_3.5rem_4rem_4rem_4.5rem_5rem] items-center gap-x-3 px-4";
+  "grid min-w-[58.25rem] grid-cols-[2.5rem_minmax(14rem,1fr)_4rem_3.5rem_4.5rem_3.5rem_4rem_4rem_4.5rem_5rem] items-center gap-x-3 px-4";
 
 /**
  * Ages are rendered against the browser's clock, which is a second or so past
@@ -85,8 +74,8 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
   const clipped = repos.repos.filter((row) => row.truncated).length;
 
   return (
-    <PageShell title="Projects">
-      <PageToolbar>
+    <PageShell>
+      <PageToolbar title="Projects">
         <ToolbarSummary>
             {repos.repos.length} project{repos.repos.length === 1 ? "" : "s"}
             {" · "}
@@ -173,7 +162,7 @@ export function RepoList({ repos, q }: { repos: ReposPayload; q?: string }) {
           >
             {/* The forge column is a two-letter mark with no room for a word, so
                 its header is a label rather than text. */}
-            <span role="columnheader" aria-label="Forge" />
+            <span role="columnheader"><span className="sr-only">Forge</span></span>
             <span role="columnheader">Project</span>
             <span role="columnheader" className="text-right">PRs</span>
             <span role="columnheader" className="text-right">Open</span>

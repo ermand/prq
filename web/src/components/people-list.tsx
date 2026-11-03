@@ -130,8 +130,8 @@ export function PeopleList({
   const duplicates = sameNameGroups(visible);
 
   return (
-    <PageShell title="People">
-      <PageToolbar>
+    <PageShell>
+      <PageToolbar title="People">
         <ToolbarSummary>
             {visible.length} identit{visible.length === 1 ? "y" : "ies"}
             {filter !== "" && <> {" · "}of {people.people.length}</>}
@@ -305,7 +305,7 @@ function PersonRowView({
           the inert cell it now lives in. */}
       <span
         role="cell"
-        className="pointer-events-none flex min-w-0 flex-1 items-center gap-2"
+        className="pointer-events-none flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 py-2 lg:flex-nowrap lg:py-0"
       >
         {!editing && (
           <Link

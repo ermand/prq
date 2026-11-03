@@ -54,21 +54,8 @@ import {
   TOOLBAR_CONTROL,
 } from "./system";
 
-/**
- * The width below which a row stops shrinking and the region scrolls instead.
- * Derived from the tracks below, not chosen: the six fixed ones sum to 28.5rem,
- * the six `gap-x-3` gutters add 4.5rem and `px-4` adds 2rem, so the columns need
- * 35rem before the path gets anything. Without a floor `minmax(0,1fr)` hits zero
- * below 560px and the path — the only thing that says which project a row is
- * about to delete — renders 0px wide; measured at 320px with 242 elements past
- * the right edge. The extra 3.75rem is the slack the path has at 768px, the
- * narrowest width the audit measured clean, so nothing moves at or above that.
- *
- * It is on the row's outer box as well as the grid because that box carries the
- * left edge and the inactive tint, and a 320px tint under a 620px row is a row
- * that looks like it stops halfway.
- */
-const ROW_MIN = "min-w-[38.75rem]";
+/** Keep project names readable beside the 35rem of controls and metadata. */
+const ROW_MIN = "min-w-[49rem]";
 
 /**
  * Shared by the header labels and every row so the two cannot drift. Widths in
@@ -76,7 +63,7 @@ const ROW_MIN = "min-w-[38.75rem]";
  * with the digits they hold instead of stranding them on a 3000px screen.
  */
 const COLS =
-  `grid ${ROW_MIN} grid-cols-[2.5rem_minmax(0,1fr)_5rem_5rem_5rem_5rem_6rem] items-center gap-x-3 px-4`;
+  `grid ${ROW_MIN} grid-cols-[2.5rem_minmax(14rem,1fr)_5rem_5rem_5rem_5rem_6rem] items-center gap-x-3 px-4`;
 
 /**
  * Everything in the scrolling area is capped and centred rather than
@@ -252,8 +239,8 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
   }
 
   return (
-    <PageShell title="Settings">
-      <PageToolbar>
+    <PageShell>
+      <PageToolbar title="Settings">
         <ToolbarSummary>
             {settings.projects.length} tracked project
             {settings.projects.length === 1 ? "" : "s"}
@@ -353,7 +340,7 @@ export function SettingsPanel({ settings }: { settings: SettingsPayload }) {
             className={`${PANEL} ${COLS} ${TABLE_HEAD}`}
           >
             {/* Two letters wide, so the header is a label and not a word. */}
-            <span role="columnheader" aria-label="Forge" />
+            <span role="columnheader"><span className="sr-only">Forge</span></span>
             <span role="columnheader">Project</span>
             <span role="columnheader" className="text-right">Stored</span>
             <span role="columnheader" className="text-right">Census</span>

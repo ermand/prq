@@ -33,18 +33,20 @@ export const Route = createFileRoute("/repos")({
     variant: search.variant === "B" || search.variant === "C" ? search.variant : undefined,
   }),
   loaderDeps: ({ search }) => ({ r: search.r }),
-  loader: async ({ deps }) => ({
-    repos: await getRepos(),
-    detail: deps.r === undefined ? null : await getRepo({ data: deps.r }),
-  }),
+  loader: async ({ deps }) =>
+    deps.r === undefined
+      ? { repos: await getRepos(), detail: null }
+      : { repos: null, detail: await getRepo({ data: deps.r }) },
   component: Repos,
 });
 
 function Repos() {
   const { repos, detail } = Route.useLoaderData();
-  const { r, q } = Route.useSearch();
+  const { q } = Route.useSearch();
 
-  if (repos.empty) {
+  if (detail !== null) return <RepoDetail detail={detail} />;
+
+  if (repos === null || repos.empty) {
     return (
       <EmptyCentered title="Projects">
         No census yet. Run <code className="text-fg">prq census</code> to read
@@ -52,10 +54,6 @@ function Repos() {
         the only thing on this page that costs a request.
       </EmptyCentered>
     );
-  }
-
-  if (r !== undefined && detail !== null) {
-    return <RepoDetail detail={detail} />;
   }
 
   return <RepoList repos={repos} q={q} />;

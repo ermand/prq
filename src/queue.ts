@@ -14,6 +14,11 @@
  *   `fetch`, which is invasive and, since ticket 0028 made a steady-state
  *   project cost *one* request, pointless. A project is the unit that already
  *   has a durable resume point: its watermark.
+ * - **One request may answer several work items.** Incremental GitHub jobs are
+ *   claimed up to fifty at a time and read by one grouped search, each against
+ *   its own watermark. A job is still one project: it is claimed, finished and
+ *   released on its own row, and whatever the group cannot answer soundly is
+ *   read alone. Twenty movers went from twenty requests to one.
  * - **So no cursor is ever checkpointed.** An interrupted project restarts from
  *   its watermark, which is sound because the watermark only advances on a
  *   completed read, and cheap because a resumed read is the same one request.
@@ -21,7 +26,7 @@
  *   claim can expire while its walk is still going — and that is safe because
  *   0028's write merges per pull request and replaces a pull request's review
  *   acts wholesale. Re-running a job costs a request, never a duplicate row.
- * - **The interactive sync does not go through the queue.** It is four points,
+ * - **The interactive sync does not go through the queue.** It is three points,
  *   a human is waiting, and queueing it would add latency for no budget saving.
  *   It is still *accounted* — every request it makes is in `forge_request` — and
  *   still *paced*, which is what the map actually wanted. There are therefore no
@@ -35,6 +40,7 @@
 
 import { PROVIDER_ORDER, performCensus, type CensusProgress } from "./engine";
 import type { Provider } from "./domain";
+import { CENSUS_GROUP } from "./query";
 import { CLAIM_TIMEOUT_MS, type QueuedJob, type Store } from "./store";
 import { ForgeError } from "./throttle";
 
@@ -50,6 +56,15 @@ export const CENSUS_JOB = "census";
  * times is not going to succeed on the fourth without something changing.
  */
 export const MAX_JOB_ATTEMPTS = 3;
+
+/**
+ * How many jobs a drainer takes at once, when they can be answered together:
+ * incremental GitHub reads, fifty of which one grouped search covers
+ * (`CENSUS_GROUP`). Every other job is still taken alone. A whole read can run
+ * for minutes, and fifty claims held through fifty of them would outlive
+ * `CLAIM_TIMEOUT_MS` and be handed to a second drainer mid-walk.
+ */
+export const GROUP_CLAIM = CENSUS_GROUP;
 
 /** Who holds a claim. Diagnostic only: correctness comes from the claim transaction. */
 const holder = (): string => `${process.pid}@${Bun.env.HOSTNAME ?? "local"}`;
@@ -107,32 +122,44 @@ export async function drain(
 
   while (outcome.done.length < limit) {
     signal?.throwIfAborted();
-    const job = store.claimJob(by, new Date());
-    if (job === null) break;
+    const first = store.claimJob(by, new Date());
+    if (first === null) break;
+    const jobs = [first];
+    if (first.provider === "github" && !first.whole) {
+      // Capped by `limit`, which counts jobs, not requests.
+      while (jobs.length < GROUP_CLAIM && outcome.done.length + jobs.length < limit) {
+        const next = store.claimJob(by, new Date(), { provider: "github", whole: false });
+        if (next === null) break;
+        jobs.push(next);
+      }
+    }
 
     try {
       // Straight through `performCensus`, which is the same path `prq census`
-      // takes: one project, its watermark, the merging write, and the roster
-      // rebuilt once at the end. A drainer that had its own copy of that
-      // sequence would be a second implementation to keep honest.
+      // takes: the projects, their watermarks, the grouped read where the
+      // provider offers one, the merging write, and the roster rebuilt once at
+      // the end. A drainer that had its own copy of that sequence would be a
+      // second implementation to keep honest.
       const only: Record<Provider, string[]> = { github: [], gitlab: [] };
-      only[job.provider] = [job.repo];
-      const [progress] = await performCensus(store, only, {
+      only[first.provider] = jobs.map((job) => job.repo);
+      const progress = await performCensus(store, only, {
         onProgress,
         signal,
-        rebuild: job.whole,
+        rebuild: first.whole,
       });
-      if (progress !== undefined) outcome.done.push(progress);
-      store.finishJob(job.id);
+      outcome.done.push(...progress);
+      for (const job of jobs) store.finishJob(job.id);
     } catch (error) {
       if (signal?.aborted === true) {
-        // Hand it straight back: a cancelled job is not a failed one, and the
+        // Hand them straight back: a cancelled job is not a failed one, and the
         // next drain should find it due immediately.
-        store.releaseJob(job.id, null, MAX_JOB_ATTEMPTS);
+        for (const job of jobs) store.releaseJob(job.id, null, MAX_JOB_ATTEMPTS);
         throw error;
       }
-      const deferred = release(store, job, error);
-      if (deferred !== null) outcome.deferred.push(deferred);
+      for (const job of jobs) {
+        const deferred = release(store, job, error);
+        if (deferred !== null) outcome.deferred.push(deferred);
+      }
     }
   }
 

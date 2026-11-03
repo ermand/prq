@@ -97,16 +97,16 @@ export function Row({
         {/* `shrink` without grow. As `flex-1` the title absorbed all the slack
             and shoved the badges over beside the age, so on a 3000px screen the
             badges describing a PR sat a thousand pixels from its title. */}
-        <span className="flex min-w-0 shrink items-baseline gap-2">
+        <span className="flex w-full min-w-0 shrink items-baseline gap-2 lg:w-auto">
           {pr.draft && (
             <span className="shrink-0 text-chip tracking-wide text-fg-muted uppercase">
               draft
             </span>
           )}
-          <span className="truncate text-body text-fg">{pr.title}</span>
+          <span className="min-w-0 text-body text-fg [overflow-wrap:anywhere] lg:truncate">{pr.title}</span>
         </span>
 
-        <span className="flex shrink-0 flex-wrap items-center gap-1.5 lg:mr-auto">
+        <span className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-1.5 lg:mr-auto">
           {verdict && <Badge tone={verdict.tone}>{verdict.text}</Badge>}
           {checks && <Badge tone={checks.tone}>{checks.text}</Badge>}
           {merge && <Badge tone={merge.tone}>{merge.text}</Badge>}
@@ -145,32 +145,18 @@ export function Row({
   );
 }
 
-/**
- * The identity column: provider, path, number.
- *
- * Shared with the pulse panel, which renders the same kind of row for the same
- * pull requests — two copies of this drifted apart within a day of the panel
- * existing.
- *
- * Fixed width so the titles line up down the list, and the number is pushed to
- * the *right* of that box rather than left to trail the path. Measured before:
- * the numbers' right edges scattered across 39px — 295, 324, 332, 334 — while
- * this file's own comment claimed they lined up. They line up now.
- *
- * The path sits in its own clipping box with the number outside it: a long
- * single-segment repo used to overflow the column and shunt `#22` straight into
- * the title with no gap. Within that box the prefix gives way first and the last
- * segment is kept, because cutting from the right gave `…/kesh/k…` — losing
- * exactly the part that tells `kesh-back` from `kesh-front`.
- */
+/** Full paths wrap on narrow screens; desktop keeps a fixed identity column. */
 export function RowIdentity({ pr }: { pr: PullRequest }) {
   return (
     <span
       title={pr.repo}
-      className="flex shrink-0 items-baseline gap-1.5 font-mono text-meta text-fg-muted lg:w-[14rem]"
+      className="flex w-full min-w-0 items-baseline gap-1.5 font-mono text-meta text-fg-muted lg:w-[14rem] lg:shrink-0"
     >
       <span className="shrink-0 text-fg-subtle">{providerLabel(pr.provider)}</span>
-      <RepoPath path={pr.repo} className="min-w-0 shrink text-meta" />
+      <span className="min-w-0 text-fg [overflow-wrap:anywhere] lg:hidden">{pr.repo}</span>
+      <span className="hidden min-w-0 shrink lg:block">
+        <RepoPath path={pr.repo} className="text-meta" />
+      </span>
       <span className="shrink-0 text-fg-muted lg:ml-auto">#{pr.number}</span>
     </span>
   );
@@ -186,7 +172,7 @@ export function RowIdentity({ pr }: { pr: PullRequest }) {
 export function RowMeta({ pr, now }: { pr: PullRequest; now: Date }) {
   return (
     <>
-      <span className="w-11 shrink-0 text-right font-mono text-meta text-fg-muted">
+      <span className="ml-auto w-11 shrink-0 text-right font-mono text-meta text-fg-muted lg:ml-0">
         {relativeAge(pr.updatedAt, now)}
       </span>
       <span className="hidden w-28 shrink-0 truncate text-right text-meta text-fg-muted xl:block">

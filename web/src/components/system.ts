@@ -11,7 +11,7 @@
  */
 
 /** GitHub-style application content width: roomy, bounded, identical everywhere. */
-export const PAGE_FRAME = "mx-auto box-border w-full max-w-[80rem] px-4";
+export const PAGE_FRAME = "mx-auto box-border w-full max-w-[80rem] px-3 sm:px-4";
 /** Global application bar. */
 export const APP_NAV = "h-12 shrink-0 border-b border-border-muted bg-canvas";
 
@@ -20,11 +20,11 @@ export const PAGE_TOOLBAR = "shrink-0 border-b border-border-muted bg-surface";
 
 /** Standard toolbar contents. Pair with `PAGE_FRAME` unless the page is full-width. */
 export const TOOLBAR_CONTENT =
-  "flex min-h-14 flex-wrap items-center gap-x-4 gap-y-2";
+  "flex min-h-14 flex-wrap items-center gap-x-4 gap-y-3 py-3";
 
 /** Right-side cluster: search, pills, primary action. */
 export const TOOLBAR_ACTIONS =
-  "ml-auto flex max-w-full flex-wrap items-center justify-end gap-2";
+  "flex w-full max-w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto sm:justify-end";
 
 /** Column headers and data rows share a fixed vertical rhythm. */
 export const TABLE_HEADER = "min-h-8";
@@ -50,7 +50,7 @@ export const SUBTABLE_ROW = "min-h-8";
  * 1568px, the author's glyphs ended at x=1364 and the forge column's divider
  * began at x=1364, so a login sat against the border with nothing between them.
  */
-export const PR_ROW_BODY = `${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 px-3 lg:flex-nowrap`;
+export const PR_ROW_BODY = `${TABLE_ROW} flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 lg:flex-nowrap lg:py-0`;
 
 /** Search/select/primary actions in page toolbars. */
 export const TOOLBAR_CONTROL =

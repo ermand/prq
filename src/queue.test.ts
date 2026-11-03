@@ -180,6 +180,90 @@ describe("draining", () => {
     store.close();
   });
 
+  describe("projects with a watermark", () => {
+    /** Gives each project a watermark, as a completed read would. */
+    function read(store: Store, repos: string[], through: string): void {
+      for (const repo of repos) {
+        store.writeCensus(
+          { provider: "github", repo, prs: [], reviews: [], scope: "full", through, reviewPrecision: "exact", failed: null, truncated: false },
+          AT,
+        );
+      }
+    }
+
+    /**
+     * Answers a grouped search with one node per `[repo, number]`, any other
+     * query with one node, and records the query names in order.
+     */
+    function serveGroup(rows: Array<[string, number]>): () => string[] {
+      const asked: string[] = [];
+      globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
+        const sent = JSON.parse(init.body) as { query: string; variables: { q?: string } };
+        const name = /query (\w+)/.exec(sent.query)?.[1] ?? "?";
+        asked.push(name);
+        const nodes =
+          name === "CensusGroup"
+            ? rows.map(([repo, number]) => ({ ...censusNode(number), repository: { nameWithOwner: repo } }))
+            : [censusNode(1)];
+        const body =
+          sent.variables.q === undefined
+            ? { repository: { pullRequests: { totalCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes } } }
+            : { search: { issueCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes } };
+        return new Response(
+          JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 4999 }, ...body } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+      return () => asked;
+    }
+
+    test("are read together in one search, and each row lands in its own project", async () => {
+      process.env.GITHUB_TOKEN = "t";
+      const store = await mem();
+      read(store, ["org/a", "org/b", "org/c"], "2026-08-26T09:00:00.000Z");
+      // GitHub's casing, not the configured one, and nothing at all for org/c.
+      const asked = serveGroup([["Org/A", 7], ["org/b", 8], ["org/b", 9]]);
+      enqueueCensus(store, { github: ["org/a", "org/b", "org/c", "org/new"], gitlab: [] }, AT);
+
+      const outcome = await drain(store);
+
+      // One grouped search for the three that have a watermark; the new project
+      // has nothing to be incremental from, so it is walked on its own.
+      expect(asked()).toEqual(["CensusGroup", "Census"]);
+      expect(outcome.done.map((p) => [p.repo, p.scope, p.prs])).toEqual([
+        ["org/a", "incremental", 1],
+        ["org/b", "incremental", 2],
+        ["org/c", "incremental", 0],
+        ["org/new", "full", 1],
+      ]);
+      expect(store.censusPrs().map((pr) => `${pr.repo}#${pr.number}`).sort()).toEqual([
+        "org/a#7",
+        "org/b#8",
+        "org/b#9",
+        "org/new#1",
+      ]);
+      expect(store.jobs()).toEqual([]);
+      store.close();
+    });
+
+    test("a row the group cannot place sends every member back to its own read", async () => {
+      // A renamed or transferred repository answers under a name nobody asked
+      // for. Guessing would credit its rows to nobody and advance the watermark
+      // past them, so they would never be read.
+      process.env.GITHUB_TOKEN = "t";
+      const store = await mem();
+      read(store, ["org/a", "org/b"], "2026-08-26T09:00:00.000Z");
+      const asked = serveGroup([["org/a", 7], ["elsewhere/b", 8]]);
+      enqueueCensus(store, { github: ["org/a", "org/b"], gitlab: [] }, AT);
+
+      const outcome = await drain(store);
+
+      expect(asked()).toEqual(["CensusGroup", "CensusSearch", "CensusSearch"]);
+      expect(outcome.done.map((p) => [p.repo, p.prs])).toEqual([["org/a", 1], ["org/b", 1]]);
+      store.close();
+    });
+  });
+
   test("a project's own failure finishes its job rather than parking it", async () => {
     // `performCensus` turns a project failure into a progress row — the history is
     // left alone and the failure is recorded — so the job is done either way. A

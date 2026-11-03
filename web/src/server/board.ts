@@ -11,13 +11,24 @@
 
 import { createServerFn } from "@tanstack/react-start";
 import { performSync, readAll } from "../../../src/engine";
-import { toPayload } from "./payload";
+import { toPayload, toSyncStatus } from "./payload";
 import { withStore } from "./with-store";
 
-export type { BoardPayload, ProviderSummary } from "./payload";
+export type { BoardPayload, ProviderSummary, SyncStatus } from "./payload";
 
 export const getBoard = createServerFn({ method: "GET" }).handler(() =>
   withStore((store, { projects }) => toPayload(readAll(store), projects, new Date())),
+);
+
+/** Two indexed `LIMIT 1` reads; no rows, no network. Every page's bar calls it. */
+export const getSyncStatus = createServerFn({ method: "GET" }).handler(() =>
+  withStore((store, { projects }) =>
+    toSyncStatus(
+      { github: store.lastSync("github"), gitlab: store.lastSync("gitlab") },
+      projects,
+      new Date(),
+    ),
+  ),
 );
 
 export const runSync = createServerFn({ method: "POST" }).handler(() =>

@@ -184,30 +184,101 @@ export function buildCensusSearch(repo: string, since: string): string {
 }
 
 /**
- * The change probe: which of many projects have moved, in **one** request.
- *
- * The thing it deliberately does not fetch is the point of it. Nothing but a
- * number, an instant and a repository name — no title, no author, no reviews —
- * because its only job is to rule projects *out*. Measured live over the
- * driver's 32 tracked repositories: **cost 1, 1.97s**, and against a two-hour
- * floor it named 4 projects out of 32. The 28 it did not name are 28 requests
- * that never have to happen.
- *
- * It never advances a watermark, and that is load-bearing rather than cautious.
- * The search index is eventually consistent, so a pull request updated seconds
- * ago may not be in it yet; if a probe that missed one were allowed to move the
- * floor, that pull request would be skipped for ever. A project is only ever
- * trusted forward by a read that actually looked at it.
+ * How many projects one grouped census search covers. 57 per-project groups
+ * were measured accepted at 4069 characters; fifty leaves room.
  */
-export const CENSUS_PROBE_QUERY = `
-query CensusProbe($q: String!, $first: Int!, $after: String) {
+export const CENSUS_GROUP = 50;
+
+/**
+ * The incremental census for several projects at once: each project's moved
+ * pull requests, **each against its own watermark**, in one search.
+ *
+ * `ISSUE_ADVANCED` rather than `ISSUE`, because only GitHub's advanced search
+ * takes `OR` and parentheses, and that is what lets every project keep its own
+ * floor. One shared floor would have to be the oldest. That is the mistake the
+ * old change probe made: one stale project drags every other project's
+ * already-read history back into the result. Measured live: `backend` since
+ * 10-20 (75) and `admin-panel` since 11-01 (1) came back as exactly 76.
+ *
+ * `repository` is selected because the rows come back interleaved and have to
+ * be dealt back to the project they belong to.
+ */
+export const CENSUS_GROUP_QUERY = `
+query CensusGroup($q: String!, $first: Int!, $after: String) {
   rateLimit { cost remaining }
-  search(query: $q, type: ISSUE, first: $first, after: $after) {
+  search(query: $q, type: ISSUE_ADVANCED, first: $first, after: $after) {
     issueCount
     pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest { number updatedAt repository { nameWithOwner } } }
+    nodes { ... on PullRequest { repository { nameWithOwner } ${CENSUS_PR_FIELDS} } }
   }
 }`;
+
+/** `is:pr ((repo:a updated:>=A) OR (repo:b updated:>=B) …)`, every part validated. */
+export function buildCensusGroupSearch(members: Array<{ repo: string; since: string }>): string {
+  if (members.length === 0) throw new Error("no projects to search");
+  if (members.length > CENSUS_GROUP) {
+    throw new Error(`a grouped search covers at most ${CENSUS_GROUP} projects, not ${members.length}`);
+  }
+  const parts = members.map(({ repo, since }) => {
+    if (!isValidRepo(repo)) throw new Error(`not owner/name: ${JSON.stringify(repo)}`);
+    if (!INSTANT.test(since)) throw new Error(`not an instant: ${JSON.stringify(since)}`);
+    return `(repo:${repo} updated:>=${since})`;
+  });
+  return `is:pr (${parts.join(" OR ")})`;
+}
+
+/**
+ * How many projects one change probe asks about. One `pullRequests(first: 1)`
+ * connection each, so a hundred of them is still `pointCost(100)` — one point.
+ */
+export const PROBE_BATCH = 100;
+
+/**
+ * The change probe: the newest pull-request instant of each of many projects, in
+ * **one** request.
+ *
+ * One aliased `repository` lookup per project rather than a search, and it
+ * replaced one. The search had to take a single floor for the whole fleet, so
+ * the oldest watermark set it. One stale project pushed it back far enough that
+ * the result set paged up to nine times, or passed `SEARCH_CAP` and ruled
+ * nothing out. On 2026-10-27 the probe came back incomplete and all 54 projects
+ * were read. Three of them had no pull requests at all. This shape takes no
+ * floor, does not page and has no cap. Measured live over 57 repositories: cost
+ * 1, 2.8–4.7s.
+ *
+ * It never advances a watermark, and that is load-bearing rather than cautious:
+ * the read that follows is a search, and the search index is eventually
+ * consistent. A project is only ever trusted forward by a read that actually
+ * looked at it.
+ *
+ * Owners and names travel as variables, never as query text, so no project path
+ * can reach the GraphQL itself.
+ */
+export function buildCensusProbe(repos: string[]): {
+  query: string;
+  variables: Record<string, string>;
+} {
+  if (repos.length === 0) throw new Error("no projects to probe");
+  if (repos.length > PROBE_BATCH) {
+    throw new Error(`a probe asks about at most ${PROBE_BATCH} projects, not ${repos.length}`);
+  }
+  const variables: Record<string, string> = {};
+  const declared: string[] = [];
+  const selected: string[] = [];
+  repos.forEach((repo, i) => {
+    const { owner, name } = splitRepo(repo);
+    variables[`o${i}`] = owner;
+    variables[`n${i}`] = name;
+    declared.push(`$o${i}: String!, $n${i}: String!`);
+    selected.push(
+      `r${i}: repository(owner: $o${i}, name: $n${i}) { pullRequests(first: 1, states: [OPEN, CLOSED, MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { updatedAt } } }`,
+    );
+  });
+  return {
+    query: `query CensusProbe(${declared.join(", ")}) {\n  rateLimit { cost remaining }\n  ${selected.join("\n  ")}\n}`,
+    variables,
+  };
+}
 
 /**
  * The index walk: every pull request number one project has, and when each last
@@ -233,30 +304,12 @@ query CensusIndex($owner: String!, $name: String!, $first: Int!, $after: String)
 }`;
 
 /**
- * The probe's search across every project that shares a floor.
+ * The index walk's declared cost.
  *
- * One `repo:` qualifier each, exactly as `buildSearchQuery` does for the scan —
- * 32 of them measured at 973 characters, well inside what search accepts. Every
- * path is validated because each one is interpolated into a query, and an
- * unvalidated one could carry a qualifier of its own.
- */
-export function buildCensusProbe(repos: string[], since: string): string {
-  if (repos.length === 0) throw new Error("no projects to probe");
-  const bad = repos.filter((repo) => !isValidRepo(repo));
-  if (bad.length > 0) {
-    throw new Error(`not owner/name: ${bad.map((r) => JSON.stringify(r)).join(", ")}`);
-  }
-  if (!INSTANT.test(since)) throw new Error(`not an instant: ${JSON.stringify(since)}`);
-  return `${repos.map((repo) => `repo:${repo}`).join(" ")} is:pr updated:>=${since}`;
-}
-
-/**
- * The probe's and the index walk's declared cost.
- *
- * One connection each — the outer `search` or `pullRequests`, with nothing nested
- * inside — so **one point**, whatever the page size. Measured 1 for both, against
- * 1 for a full page: the saving these two buy is response time, which is the
- * limit that actually bites, not points.
+ * One connection — the outer `pullRequests`, with nothing nested inside — so
+ * **one point**, whatever the page size. Measured 1, against 1 for a full page:
+ * the saving it buys is response time, which is the limit that actually bites,
+ * not points.
  */
 export function thinCost(): number {
   return pointCost(1);

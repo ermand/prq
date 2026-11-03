@@ -175,10 +175,16 @@ middle-click and cmd-click open a background tab and "copy link address" works.
 A PR whose API link failed validation shows `✕` instead, rather than a control
 that does nothing.
 
-**Sync is still explicit.** A page load calls a read-only server function; it
-never touches the network. The sync button is the only thing that does, and it is
-the only write path in the app — every other outbound action is an anchor to the
-forge, so read-only is structural rather than a matter of discipline.
+**Sync is still explicit.** Page loads read local data without contacting a forge.
+The Sync button fetches updates. Settings and profile controls write local tracking
+and identity records; outbound links open GitHub or GitLab without changing a PR.
+
+**When you last synced is in the bar on every page**, once per forge:
+`Last sync · GitHub 20m ago · GitLab 68d ago`. The ages tick while the page is
+open, the exact time is on hover, and a board older than a day is marked stale.
+They are kept apart on purpose. One age, taken from the older baseline, read
+`synced 68d ago` for a GitHub board synced that morning, because GitLab's
+credential had expired. Below 768px the ages move into the board's summary line.
 
 Reloading is safe, and slightly better than the TUI: changes are persisted, so a
 refresh re-reads the diff instead of losing it.
@@ -189,16 +195,35 @@ by a reload. The CLI behaves the same way, having printed them once.
 
 ### Filters
 
-The text box matches title, repo, author and number, so the pills next to it are
-the three things it cannot express:
+The text box matches title, repo, author and number. Additional controls filter by:
 
-- **`changed`** — only rows that moved since the last sync. This is the TUI's
-  `c`, and it was the one feature the board did not have.
-- **`forge`** — taps through `gh`, then `gl`, then off.
-- **`no drafts`**
+- **Changed**: only pull requests that changed since the last sync.
+- **All forges / GitHub / GitLab**: choose a provider.
+- **Hide drafts**: exclude draft pull requests.
 
-All of them live in the URL alongside the grouping and the selection, so a
-filtered board is a link you can send.
+**Grouped** and **List** switch the layout. **Reset filters** clears the text and
+structural filters without changing the layout or selection. The count shows how
+many open pull requests match, and all filters remain in the URL.
+
+On narrow screens, board titles wrap. Project and people tables scroll horizontally
+instead of squeezing names out of view.
+
+### Browser keyboard controls
+
+| Key | Does |
+| --- | --- |
+| `/` | Focus the board filter when no detail is open |
+| `j` / `k` | Open the next or previous pull request |
+| `o` | Open the selected pull request on its forge |
+| `Escape` | Close the detail and return focus to its row |
+| `Tab` / `Shift+Tab` | Move through controls, staying inside an open detail |
+
+The first Tab stop skips navigation. Slow page loads show a skeleton that respects
+reduced motion, and failed page loads offer **Try again**.
+
+Project and person details load only their detail payload. Census dashboards filter
+retained untracked history in SQLite before loading rows into memory. Inactive
+projects remain tracked and their history still counts.
 
 ## The census
 
@@ -229,11 +254,35 @@ acts:
 | `--rebuild` | 44 | 42 | 124.8s | 3m39s |
 | Cold, nothing stored | 44 | 42 | 124.8s | 3m39s |
 
-The routine pass is three requests because of one of them: a single search across
-every project at once, asking which have anything newer than prq last read. At a
-two-hour floor, 4 of 32 projects had moved; the other 28 are 28 requests that
-never happen. Asking a project whose pull requests were all merged and finished
-months ago is exactly the waste this avoids.
+The routine pass is three requests because of one of them: a single request
+across every project at once, asking each how recently it moved. At a two-hour
+floor, 4 of 32 projects had moved; the other 28 are 28 requests that never
+happen. Asking a project whose pull requests were all merged and finished months
+ago is exactly the waste this avoids.
+
+That request used to be a search, which had to take one floor for the whole
+fleet — the oldest watermark. One project left stale could push it back far
+enough to page nine times, or past the search's 1000-result cap, at which point
+it ruled nothing out: on 2026-10-27 that read all 54 projects, three of which
+had no pull requests at all. It is now one aliased `repository` lookup per
+project, a hundred to a request at cost 1, with no floor, no paging and no cap.
+
+**The projects that did move are then read together.** One search covers up to
+fifty of them, each project against its own watermark —
+`is:pr ((repo:a updated:>=A) OR (repo:b updated:>=B) …)`, which only GitHub's
+advanced search (`ISSUE_ADVANCED`) accepts — and the rows are dealt back out by
+repository. Replayed against the 2026-11-03 census, a week since the last one
+with 22 of 57 projects moved:
+
+| | Requests | Points | Wall |
+| --- | --- | --- | --- |
+| One search per project | 24 | 24 | ~70s |
+| **Grouped** | **5** | **5** | **21s** |
+
+Each project gets exactly the answer its own search would have given it. When the
+group cannot be read soundly as one, every member is read alone instead. That
+happens past the 1000-result cap, or when a row comes back under a repository
+nobody asked for, which means a rename or a transfer.
 
 Note what barely moved between the passes: **42 points against 1**. Points were
 never the constraint — the saving is time spent on the forge, which is what the
@@ -254,9 +303,9 @@ How it stays honest is worth knowing, because it decides which pass you want:
 - **`--rebuild` re-downloads everything**, including pull requests merged eight
   months ago that cannot have changed. It is the escape hatch for a history you
   distrust, not a routine pass.
-- The probe never moves a watermark, only a real read does. The search index is
-  eventually consistent, so a probe that misses a just-updated pull request costs
-  one extra pass rather than losing the row for ever.
+- The probe never moves a watermark, only a real read does. The read is a
+  search, and the search index is eventually consistent, so a just-updated pull
+  request it misses costs one extra pass rather than being lost for ever.
 - The floor is set five minutes behind the previous read, so the boundary is
   deliberately re-read. A burst of comment-reviews coalesces into a single
   `updated_at`, leaving trailing acts up to six seconds past it, and a floor set
@@ -292,8 +341,11 @@ the board is a separate read, still 14h old — `prq sync` refreshes it
 so it has never fetched a merged pull request in the first place — a merged one
 leaves the set, which is precisely how `left` is detected. It cannot be narrowed
 to "what changed" either: the board reports what *disappeared*, and an
-updated-since filter cannot tell "did not move" from "gone". It costs 2 requests
-and 4 points per provider.
+updated-since filter cannot tell "did not move" from "gone". On GitHub it costs
+one 1-point request per 50 results in each of its two searches. It used to ask
+for 100 at a time, at 2 points, and from 2026-09-25 on, nearly every sync's
+`involves:@me` half timed out after ~11s. That 502 was billed 12 points before
+the request was retried at 50. The size it fell back to is now where it starts.
 
 ### When a forge says no
 

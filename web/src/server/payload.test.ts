@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Provider, PullRequest } from "../../../src/domain";
 import type { ProviderOutcome, SyncOutcome } from "../../../src/engine";
-import { toPayload } from "./payload";
+import { toPayload, toSyncStatus } from "./payload";
 
 const NOW = new Date("2026-08-20T12:00:00.000Z");
 
@@ -137,5 +137,30 @@ describe("toPayload", () => {
   test("flattens both configured project lists for the header count", () => {
     const payload = toPayload(outcome([]), PROJECTS, NOW);
     expect(payload.projects).toEqual(["o/r", "g/s/p"]);
+  });
+});
+
+describe("toSyncStatus", () => {
+  test("each forge keeps its own age; tracked-but-never is shown, untracked-and-never is not", () => {
+    const github = { at: "2026-08-20T11:00:00.000Z" };
+    expect(
+      toSyncStatus({ github, gitlab: null }, { github: ["o/r"], gitlab: ["g/s/p"] }, NOW).forges,
+    ).toEqual([
+      { provider: "github", at: "2026-08-20T11:00:00.000Z" },
+      { provider: "gitlab", at: null },
+    ]);
+    expect(toSyncStatus({ github, gitlab: null }, { github: ["o/r"], gitlab: [] }, NOW).forges).toEqual([
+      { provider: "github", at: "2026-08-20T11:00:00.000Z" },
+    ]);
+  });
+
+  test("a forge no longer tracked still shows the sync its stored rows came from", () => {
+    const gitlab = { at: "2026-06-01T00:00:00.000Z" };
+    expect(
+      toSyncStatus({ github: null, gitlab }, { github: ["o/r"], gitlab: [] }, NOW).forges,
+    ).toEqual([
+      { provider: "github", at: null },
+      { provider: "gitlab", at: "2026-06-01T00:00:00.000Z" },
+    ]);
   });
 });

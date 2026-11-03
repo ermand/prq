@@ -612,28 +612,21 @@ describe("reconcileAll", () => {
 });
 
 describe("narrowToMoved", () => {
-  /** Answers a probe with the repos named, and counts requests. */
-  function stubProbe(moved: Array<{ repo: string; at: string }>, issueCount?: number): () => number {
+  /** Answers a probe with each named repo's newest instant, and counts requests. */
+  function stubProbe(moved: Array<{ repo: string; at: string }>): () => number {
     let calls = 0;
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
       calls += 1;
-      return new Response(
-        JSON.stringify({
-          data: {
-            rateLimit: { cost: 1, remaining: 4999 },
-            search: {
-              issueCount: issueCount ?? moved.length,
-              pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: moved.map((m, i) => ({
-                number: i + 1,
-                updatedAt: m.at,
-                repository: { nameWithOwner: m.repo },
-              })),
-            },
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      const { variables } = JSON.parse(init.body) as { variables: Record<string, string> };
+      const data: Record<string, unknown> = { rateLimit: { cost: 1, remaining: 4999 } };
+      for (let i = 0; `o${i}` in variables; i++) {
+        const at = moved.find((m) => m.repo === `${variables[`o${i}`]}/${variables[`n${i}`]}`)?.at;
+        data[`r${i}`] = { pullRequests: { nodes: at === undefined ? [] : [{ updatedAt: at }] } };
+      }
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
     }) as unknown as typeof fetch;
     return () => calls;
   }
@@ -689,10 +682,9 @@ describe("narrowToMoved", () => {
     store.close();
   });
 
-  test("each project is judged against its own watermark, not the shared floor", async () => {
-    // One search takes one floor — the oldest — so a project with a newer
-    // watermark can be named for activity it has already read. That must not
-    // count as movement.
+  test("each project is judged against its own watermark", async () => {
+    // A project with a newer watermark can report activity it has already read.
+    // That must not count as movement.
     process.env.GITHUB_TOKEN = "t";
     const store = await mem();
     trusted(store, ["o/old"], "2026-08-26T09:00:00.000Z");
@@ -706,20 +698,6 @@ describe("narrowToMoved", () => {
 
     expect(narrowed.projects.github).toEqual(["o/old"]);
     expect(narrowed.skipped).toEqual(["o/new"]);
-    store.close();
-  });
-
-  test("a probe past the cap rules nothing out", async () => {
-    process.env.GITHUB_TOKEN = "t";
-    const store = await mem();
-    trusted(store, ["o/a", "o/b"], "2026-08-26T09:00:00.000Z");
-    stubProbe([{ repo: "o/a", at: "2026-08-26T12:00:00Z" }], 1001);
-
-    const narrowed = await narrowToMoved(store, both(["o/a", "o/b"]));
-
-    expect(narrowed.probed).toBe(false);
-    expect(narrowed.projects.github).toEqual(["o/a", "o/b"]);
-    expect(narrowed.skipped).toEqual([]);
     store.close();
   });
 

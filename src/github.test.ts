@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MAX_PAGES, WATERMARK_MARGIN_MS } from "./census";
-import { githubCensus, indexRepoCensus, probeMoved, readRepoCensus, scan } from "./github";
+import { MAX_PAGES, SEARCH_CAP, WATERMARK_MARGIN_MS } from "./census";
+import {
+  githubCensus,
+  indexRepoCensus,
+  probeMoved,
+  readCensusGroup,
+  readRepoCensus,
+  scan,
+} from "./github";
 import { observeTraffic, type ForgeRequest } from "./traffic";
 
 const realFetch = globalThis.fetch;
@@ -379,6 +386,59 @@ interface SearchCensusSpec {
   hasNextPage?: boolean;
   endCursor?: string | null;
 }
+
+describe("the grouped census", () => {
+  const node = (repo: string, number: number) => ({ ...censusNode({ number }), repository: { nameWithOwner: repo } });
+
+  test("one search keeps every project's own floor", async () => {
+    // One shared floor would have to be the oldest, re-reading everything the
+    // newer projects already stored since then.
+    const queries = stubSearch(() => ({ nodes: [node("o/b", 4)] }));
+
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T02:00:00+02:00" },
+        { repo: "o/b", since: "2026-05-01T00:00:00Z" },
+      ],
+      "token",
+    );
+
+    expect(queries()).toEqual([
+      "is:pr ((repo:o/a updated:>=2026-04-01T00:00:00.000Z) OR (repo:o/b updated:>=2026-05-01T00:00:00.000Z))",
+    ]);
+    expect(read?.map((c) => [c.repo, c.scope, c.prs.map((pr) => pr.number)])).toEqual([
+      ["o/a", "incremental", []],
+      ["o/b", "incremental", [4]],
+    ]);
+  });
+
+  test("past the search cap it answers nothing rather than a prefix", async () => {
+    stubSearch(() => ({ nodes: [node("o/a", 1)], issueCount: SEARCH_CAP + 1 }));
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T00:00:00Z" },
+        { repo: "o/b", since: "2026-04-01T00:00:00Z" },
+      ],
+      "token",
+    );
+    expect(read).toBeNull();
+  });
+
+  test("a transport failure fails every member and keeps none of the rows", async () => {
+    stubSearch(() => new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 }));
+    const read = await readCensusGroup(
+      [
+        { repo: "o/a", since: "2026-04-01T00:00:00Z" },
+        { repo: "o/b", since: "2026-04-01T00:00:00Z" },
+      ],
+      "token",
+    );
+    expect(read?.map((c) => [c.repo, c.failed !== null, c.prs.length])).toEqual([
+      ["o/a", true, 0],
+      ["o/b", true, 0],
+    ]);
+  });
+});
 
 describe("the incremental census", () => {
   test("a watermark becomes one search, not a walk", async () => {
@@ -830,7 +890,8 @@ describe("the request log", () => {
     // Two filters, one of them paged twice.
     expect(seen).toHaveLength(3);
     expect(seen.every((request) => request.query === "scan")).toBe(true);
-    expect(seen.every((request) => request.cost === 2)).toBe(true);
+    // 101 connections at `first: 50`: one point a page, not the two a hundred cost.
+    expect(seen.every((request) => request.cost === 1)).toBe(true);
   });
 
   test("a request that never got a response is retried, and every attempt is a row", async () => {
@@ -872,80 +933,50 @@ describe("the request log", () => {
 });
 
 describe("the change probe", () => {
-  /** Answers a probe with the given repo/instant pairs, recording the query. */
-  function stubProbe(
-    pages: Array<{ nodes: Array<{ repo: string; at: string }>; issueCount?: number; hasNextPage?: boolean }>,
-  ): () => string[] {
-    const queries: string[] = [];
-    let call = 0;
+  /**
+   * Answers each probe with the newest instant of every project it asked about
+   * that `at` names, and records the projects each request asked about.
+   */
+  function stubProbe(at: Record<string, string>): () => string[][] {
+    const asked: string[][] = [];
     globalThis.fetch = (async (_url: unknown, init: { body: string }) => {
-      const sent = JSON.parse(init.body) as { variables: { q?: string } };
-      if (sent.variables.q !== undefined) queries.push(sent.variables.q);
-      const page = pages[Math.min(call++, pages.length - 1)]!;
-      return new Response(
-        JSON.stringify({
-          data: {
-            rateLimit: { cost: 1, remaining: 4999 },
-            search: {
-              issueCount: page.issueCount ?? page.nodes.length,
-              pageInfo: { hasNextPage: page.hasNextPage ?? false, endCursor: "c" },
-              nodes: page.nodes.map((n, i) => ({
-                number: i + 1,
-                updatedAt: n.at,
-                repository: { nameWithOwner: n.repo },
-              })),
-            },
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      const { variables } = JSON.parse(init.body) as { variables: Record<string, string> };
+      const repos: string[] = [];
+      for (let i = 0; `o${i}` in variables; i++) repos.push(`${variables[`o${i}`]}/${variables[`n${i}`]}`);
+      asked.push(repos);
+      const data: Record<string, unknown> = { rateLimit: { cost: 1, remaining: 4999 } };
+      repos.forEach((repo, i) => {
+        const newest = at[repo];
+        data[`r${i}`] = { pullRequests: { nodes: newest === undefined ? [] : [{ updatedAt: newest }] } };
+      });
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
     }) as unknown as typeof fetch;
-    return () => queries;
+    return () => asked;
   }
 
-  test("one request names every project that moved, and its newest instant", async () => {
-    // Measured live over 32 repositories: cost 1, 1.97s, and against a two-hour
-    // floor it named four of them. The other 28 are 28 requests that never happen.
-    const queries = stubProbe([
-      {
-        nodes: [
-          { repo: "o/a", at: "2026-08-26T10:00:00Z" },
-          { repo: "o/a", at: "2026-08-26T12:00:00Z" },
-          { repo: "o/c", at: "2026-08-26T11:00:00Z" },
-        ],
-      },
-    ]);
+  test("one request answers for every project, and a project with no pull requests is absent", async () => {
+    const asked = stubProbe({ "o/a": "2026-08-26T12:00:00Z", "o/c": "2026-08-26T11:00:00Z" });
 
-    const moved = await probeMoved(["o/a", "o/b", "o/c"], "token", "2026-08-26T09:00:00Z");
+    const latest = await probeMoved(["o/a", "o/b", "o/c"], "token");
 
-    expect(queries()).toEqual([
-      "repo:o/a repo:o/b repo:o/c is:pr updated:>=2026-08-26T09:00:00.000Z",
-    ]);
-    expect(moved.complete).toBe(true);
-    // The newest per project, not the first seen: the caller compares it against
-    // that project's own watermark.
-    expect(moved.latest).toEqual({
+    expect(asked()).toEqual([["o/a", "o/b", "o/c"]]);
+    expect(latest).toEqual({
       "o/a": "2026-08-26T12:00:00.000Z",
       "o/c": "2026-08-26T11:00:00.000Z",
     });
   });
 
-  test("past the search cap it rules nothing out", async () => {
-    // A probe that wrongly rules a project out skips it for ever, so a probe that
-    // cannot see everything must say so rather than answer from a prefix.
-    stubProbe([{ nodes: [{ repo: "o/a", at: "2026-08-26T10:00:00Z" }], issueCount: 1001 }]);
-    const moved = await probeMoved(["o/a", "o/b"], "token", "2026-08-26T09:00:00Z");
-    expect(moved.complete).toBe(false);
-    expect(moved.latest).toEqual({});
-  });
+  test("a fleet past one batch is asked in batches, and every answer is kept", async () => {
+    const repos = Array.from({ length: 101 }, (_, i) => `o/r${i}`);
+    const asked = stubProbe({ "o/r0": "2026-08-26T10:00:00Z", "o/r100": "2026-08-26T10:30:00Z" });
 
-  test("pages until the cursor stops", async () => {
-    stubProbe([
-      { nodes: [{ repo: "o/a", at: "2026-08-26T10:00:00Z" }], issueCount: 2, hasNextPage: true },
-      { nodes: [{ repo: "o/b", at: "2026-08-26T10:30:00Z" }], issueCount: 2 },
-    ]);
-    const moved = await probeMoved(["o/a", "o/b"], "token", "2026-08-26T09:00:00Z");
-    expect(Object.keys(moved.latest).sort()).toEqual(["o/a", "o/b"]);
+    const latest = await probeMoved(repos, "token");
+
+    expect(asked().map((batch) => batch.length)).toEqual([100, 1]);
+    expect(Object.keys(latest).sort()).toEqual(["o/r0", "o/r100"]);
   });
 
   test("an empty fleet asks nothing", async () => {
@@ -954,9 +985,8 @@ describe("the change probe", () => {
       called = true;
       return new Response("{}");
     }) as unknown as typeof fetch;
-    const moved = await probeMoved([], "token", "2026-08-26T09:00:00Z");
+    expect(await probeMoved([], "token")).toEqual({});
     expect(called).toBe(false);
-    expect(moved).toEqual({ latest: {}, complete: true });
   });
 });
 

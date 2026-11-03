@@ -1,27 +1,7 @@
-/**
- * What moved since the last sync.
- *
- * Two things were wrong with it, both measured at 1440px rather than argued
- * about:
- *
- * - **It had its own geometry.** Rows were 48px against the board's 40px, and
- *   because the panel applied `PAGE_FRAME` *inside* the frame the board already
- *   sets, its content sat 16px in from the rows below it. Two rhythms and two
- *   left edges in one scrolling column.
- * - **The title was `flex-1`.** It absorbed 763px of a 1248px row and shoved the
- *   badges to the far right, leaving an 84px hole in the middle and growing on a
- *   wider screen — the exact failure `row.tsx` documents having already fixed
- *   for the board rows.
- *
- * So the row now borrows the board's column order and its `TABLE_ROW` rhythm: a
- * fixed identity column, then the title, then what changed, all of it aligned
- * with the list underneath. The one deliberate difference is the payload — a
- * board row shows *state*, this shows the *transition*, because that is the
- * question the panel exists to answer and the board rows below already answer
- * the other one.
- */
+/** Changes among visible rows, plus departures that no longer have a board row. */
 
 import { Link } from "@tanstack/react-router";
+import { useMemo } from "react";
 import type { Change } from "../../../src/changes";
 import type { PullRequest } from "../../../src/domain";
 import { ChangeSentences } from "./change";
@@ -34,48 +14,57 @@ export function PulseSummary({
   changesByPr,
   selectedId,
   now,
+  filtered = false,
 }: {
   prs: PullRequest[];
   changes: Change[];
   changesByPr: Map<string, Change[]>;
   selectedId: string | null;
   now: Date;
+  filtered?: boolean;
 }) {
-  const moved = prs.filter((pr) => (changesByPr.get(pr.id)?.length ?? 0) > 0);
-  const departed = changes.filter((change) => change.kind === "left");
-  const gone = [
-    ...new Set(
-      departed
-        .map((change) => change.from)
-        .filter((repo): repo is string => repo !== null),
-    ),
-  ];
+  const moved = useMemo(
+    () => prs.filter((pr) => (changesByPr.get(pr.id)?.length ?? 0) > 0),
+    [prs, changesByPr],
+  );
+  const { departed, gone } = useMemo(() => {
+    const departed = changes.filter((change) => change.kind === "left");
+    const gone = [...new Set(
+      departed.map((change) => change.from).filter((repo): repo is string => repo !== null),
+    )];
+    return { departed, gone };
+  }, [changes]);
+
+  const departures = departed.length > 0 && (
+    <p className="text-meta text-fg-muted [overflow-wrap:anywhere]">
+      {departed.length} left the board{gone.length > 0 ? `: ${gone.join(", ")}` : "."}
+    </p>
+  );
+
+  if (moved.length === 0) {
+    return (
+      <div role="status" className="space-y-1 border-b border-border-muted py-2 text-meta text-fg-muted">
+        <p>{filtered
+          ? "No matching pull requests changed since the last sync."
+          : departed.length > 0
+            ? "No open pull requests changed since the last sync."
+            : "No changes since the last sync."}</p>
+        {departures}
+      </div>
+    );
+  }
 
   return (
     <section aria-labelledby="pulse-heading" className="shrink-0">
-      {/* One block, one padding. The old header spent 121px on three lines, one
-          of which was a sentence about the board rather than about the diff. */}
+      {/* Keep the summary aligned with the board rows. */}
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-3">
         <h2 id="pulse-heading" className="text-group text-fg">
-          {moved.length === 0
-            ? "Nothing moved since the last sync"
-            : `${moved.length} moved since the last sync`}
+          {moved.length} {filtered ? "matching pull requests changed" : "changed"} since the last sync
         </h2>
-        {gone.length > 0 && (
-          <p className="text-meta text-fg-muted">
-            {departed.length} left the set — {gone.join(", ")}
-          </p>
-        )}
+        {departures}
       </div>
 
-      {moved.length === 0 ? (
-        <p className="border-t border-border-muted py-3 text-body text-fg-muted">
-          Sync again to get a diff. Everything below is inventory.
-        </p>
-      ) : (
-        /* One rule above the group and one below it, rather than a hairline
-           between every row: the board's own lists have no row separators, and
-           eight of them here made this panel a different kind of table. */
+      {/* State transitions above; current state in the board below. */}
         <ul className="border-y border-border-muted">
           {moved.map((pr) => (
             <li key={pr.id}>
@@ -88,7 +77,6 @@ export function PulseSummary({
             </li>
           ))}
         </ul>
-      )}
     </section>
   );
 }
@@ -152,16 +140,16 @@ function PulseRow({
 
         {/* `shrink` without grow, so the slack goes to the gap after the badges
             rather than between the title and the thing describing it. */}
-        <span className="flex min-w-0 shrink items-baseline gap-2">
+        <span className="flex w-full min-w-0 shrink items-baseline gap-2 lg:w-auto">
           {pr.draft && (
             <span className="shrink-0 text-chip tracking-wide text-fg-muted uppercase">draft</span>
           )}
-          <span className="truncate text-body text-fg">{pr.title}</span>
+          <span className="min-w-0 text-body text-fg [overflow-wrap:anywhere] lg:truncate">{pr.title}</span>
         </span>
 
         {/* The one deliberate difference from a board row: what changed, where a
             board row carries what it currently is. */}
-        <span className="flex shrink-0 flex-wrap items-center gap-1.5 lg:mr-auto">
+        <span className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-1.5 lg:mr-auto">
           <ChangeSentences changes={changes} />
         </span>
 
