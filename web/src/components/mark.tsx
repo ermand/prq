@@ -1,4 +1,4 @@
-/** A branching q: the review queue and the path out to a forge. */
+/** The review queue mark, shared with the browser favicon. */
 interface MarkProps {
   size?: number;
   className?: string;
